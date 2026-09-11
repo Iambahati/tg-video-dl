@@ -4,6 +4,7 @@ DOMAIN_TO_PLATFORM = {
     "twitter.com": "Twitter/X",
     "x.com": "Twitter/X",
     "mobile.twitter.com": "Twitter/X",
+    "video.twimg.com": "Twitter/X",
     "tiktok.com": "TikTok",
     "vm.tiktok.com": "TikTok",
     "vt.tiktok.com": "TikTok",
