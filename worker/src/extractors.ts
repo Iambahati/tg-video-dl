@@ -4,17 +4,23 @@
 //   ytdlp      the same yt-dlp service hosted elsewhere (YTDLP_API_URL)
 // EXTRACTORS sets the order they are tried in, e.g. "container,cobalt".
 
-import { containerKey } from './container.js';
+import { containerKey } from './container.ts';
+import type { Env, Link, MediaItem, MediaKind } from './types.ts';
 
 export class UserFacingError extends Error {
-  constructor(message, { retryable = false } = {}) {
+  userMessage: string;
+  retryable: boolean;
+  /** Another extractor won't do better (private, deleted, unsupported). */
+  final = false;
+
+  constructor(message: string, { retryable = false }: { retryable?: boolean } = {}) {
     super(message);
     this.userMessage = message;
     this.retryable = retryable;
   }
 }
 
-const COBALT_ERRORS = {
+const COBALT_ERRORS: Record<string, string> = {
   'error.api.link.invalid': "That link doesn't look like a post I can download.",
   'error.api.link.unsupported': "That link isn't supported yet.",
   'error.api.service.unsupported': "That site isn't supported.",
@@ -36,7 +42,7 @@ const COBALT_ERRORS = {
 /**
  * @returns {Promise<{items: Array<{url?: string, response?: Response, filename?: string, type: string}>, via: string}>}
  */
-export async function resolveMedia(link, env) {
+export async function resolveMedia(link: Link, env: Env): Promise<{ items: MediaItem[]; via: string }> {
   if (link.direct) {
     const name = new URL(link.url).pathname.split('/').pop();
     return { items: [{ url: link.url, filename: name, type: guessType(name) || 'video' }], via: 'direct' };
@@ -45,10 +51,10 @@ export async function resolveMedia(link, env) {
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
-  let lastErr;
+  let lastErr: unknown;
   for (const name of order) {
+    if (!isExtractor(name)) continue;
     const fn = EXTRACTORS[name];
-    if (!fn) continue;
     if (!isConfigured(name, env)) continue;
     try {
       const items = await fn(link, env);
@@ -64,19 +70,35 @@ export async function resolveMedia(link, env) {
   throw lastErr;
 }
 
-function isConfigured(name, env) {
+function isConfigured(name: ExtractorName, env: Env): boolean {
   if (name === 'container') return !!env.YTDLP_CONTAINER;
   if (name === 'cobalt') return !!env.COBALT_API_URL;
   if (name === 'ytdlp') return !!env.YTDLP_API_URL;
   return false;
 }
 
-const EXTRACTORS = { container: viaContainer, cobalt: viaCobalt, ytdlp: viaYtdlp };
+type ExtractorName = 'container' | 'cobalt' | 'ytdlp';
+const EXTRACTORS: Record<ExtractorName, (link: Link, env: Env) => Promise<MediaItem[]>> = {
+  container: viaContainer,
+  cobalt: viaCobalt,
+  ytdlp: viaYtdlp,
+};
+const isExtractor = (name: string): name is ExtractorName => name in EXTRACTORS;
 
-async function viaCobalt(link, env) {
-  const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
+interface CobaltResponse {
+  status: string;
+  url?: string;
+  filename?: string;
+  picker?: { type: string; url: string }[];
+  error?: { code?: string };
+  text?: string;
+}
+
+async function viaCobalt(link: Link, env: Env): Promise<MediaItem[]> {
+  if (!env.COBALT_API_URL) return [];
+  const headers: Record<string, string> = { Accept: 'application/json', 'Content-Type': 'application/json' };
   if (env.COBALT_API_KEY) headers.Authorization = `Api-Key ${env.COBALT_API_KEY}`;
-  let res;
+  let res: Response;
   try {
     res = await fetch(env.COBALT_API_URL, {
       method: 'POST',
@@ -88,10 +110,10 @@ async function viaCobalt(link, env) {
         downloadMode: 'auto',
       }),
     });
-  } catch (e) {
+  } catch {
     throw new UserFacingError("Couldn't reach the cobalt extractor.", { retryable: true });
   }
-  let data;
+  let data: CobaltResponse;
   try {
     data = await res.json();
   } catch {
@@ -105,7 +127,7 @@ async function viaCobalt(link, env) {
     case 'stream': // older cobalt versions
       return [{ url: data.url, filename: data.filename, type: guessType(data.filename) || 'video' }];
     case 'picker':
-      return (data.picker || []).map((p) => ({ url: p.url, type: p.type === 'photo' ? 'photo' : 'video' }));
+      return (data.picker || []).map((p): MediaItem => ({ url: p.url, type: p.type === 'photo' ? 'photo' : 'video' }));
     case 'error': {
       const code = data.error?.code || data.text || 'unknown';
       const msg = COBALT_ERRORS[code] || `The extractor couldn't get that post (${code}).`;
@@ -121,11 +143,12 @@ async function viaCobalt(link, env) {
   }
 }
 
-async function viaContainer(link, env) {
+async function viaContainer(link: Link, env: Env): Promise<MediaItem[]> {
+  if (!env.YTDLP_CONTAINER) return [];
   // One instance is plenty for personal use; it handles several downloads at once.
   const stub = env.YTDLP_CONTAINER.getByName('instance-0');
   const apiKey = await containerKey(env);
-  let res;
+  let res: Response;
   try {
     res = await stub.fetch('http://container/download', {
       method: 'POST',
@@ -133,18 +156,19 @@ async function viaContainer(link, env) {
       body: JSON.stringify({ url: link.url, maxHeight: Number(env.VIDEO_QUALITY) || 1080 }),
     });
   } catch (e) {
-    console.error('container call failed', e?.message || e);
+    console.error('container call failed', e instanceof Error ? e.message : e);
     throw new UserFacingError("Couldn't reach the yt-dlp container. Try again in a minute.", { retryable: true });
   }
   return ytdlpResult(res, 'the yt-dlp container');
 }
 
-async function viaYtdlp(link, env) {
-  const headers = { 'Content-Type': 'application/json' };
+async function viaYtdlp(link: Link, env: Env): Promise<MediaItem[]> {
+  if (!env.YTDLP_API_URL) return [];
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (env.YTDLP_API_KEY) headers.Authorization = `Bearer ${env.YTDLP_API_KEY}`;
   const base = env.YTDLP_API_URL.endsWith('/') ? env.YTDLP_API_URL : `${env.YTDLP_API_URL}/`;
   await wakeYtdlp(base);
-  let res;
+  let res: Response;
   try {
     res = await fetch(new URL('download', base).toString(), {
       method: 'POST',
@@ -159,7 +183,7 @@ async function viaYtdlp(link, env) {
 
 // Free hosts (Render, Koyeb) put an idle service to sleep and take up to a minute to wake it,
 // showing a placeholder page meanwhile. Ask /health until the real service answers.
-async function wakeYtdlp(base, waitMs = 90000) {
+async function wakeYtdlp(base: string, waitMs = 90000): Promise<void> {
   const deadline = Date.now() + waitMs;
   for (;;) {
     try {
@@ -175,7 +199,7 @@ async function wakeYtdlp(base, waitMs = 90000) {
   }
 }
 
-async function ytdlpResult(res, who) {
+async function ytdlpResult(res: Response, who: string): Promise<MediaItem[]> {
   if (res.ok && (res.headers.get('content-type') || '').startsWith('text/html')) {
     await res.body?.cancel();
     throw new UserFacingError(`${who[0].toUpperCase()}${who.slice(1)} is still starting up. Try again in a minute.`, { retryable: true });
@@ -183,7 +207,7 @@ async function ytdlpResult(res, who) {
   if (!res.ok) {
     let detail = '';
     try {
-      detail = (await res.json()).error || '';
+      detail = ((await res.json()) as { error?: string }).error || '';
     } catch {}
     const err = new UserFacingError(
       `${who[0].toUpperCase()}${who.slice(1)} couldn't get that post${detail ? `: ${detail}` : ` (HTTP ${res.status})`}.`,
@@ -192,7 +216,7 @@ async function ytdlpResult(res, who) {
     err.final = /private|unavailable|removed|not exist/i.test(detail);
     throw err;
   }
-  const h = (name) => {
+  const h = (name: string): string | null => {
     const v = res.headers.get(name);
     if (!v) return null;
     try {
@@ -213,11 +237,11 @@ async function ytdlpResult(res, who) {
   return [{ response: res, filename, meta, type: guessType(filename, res.headers.get('content-type')) || 'video' }];
 }
 
-export function guessType(filename, contentType) {
+export function guessType(filename: string | null | undefined, contentType?: string | null): MediaKind | null {
   const ct = (contentType || '').toLowerCase();
   if (ct.startsWith('image/')) return 'photo';
   if (ct.startsWith('video/')) return 'video';
-  const ext = (filename || '').split('.').pop().toLowerCase();
+  const ext = (filename || '').split('.').pop()?.toLowerCase() ?? '';
   if (['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(ext)) return 'photo';
   if (['mp4', 'mov', 'webm', 'mkv', 'm4v'].includes(ext)) return 'video';
   if (['mp3', 'm4a', 'opus', 'ogg'].includes(ext)) return 'audio';

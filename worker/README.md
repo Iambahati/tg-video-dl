@@ -194,7 +194,7 @@ machine (or Render service) is up: `curl https://<your address>/health`.
 
 `wrangler.toml` is the free setup. [`scripts/containers.mjs`](scripts/containers.mjs) writes a
 copy, `wrangler.containers.toml`, that adds a `YtdlpContainer`
-([`src/container.js`](src/container.js)) running the same `../extractor` image on Cloudflare,
+([`src/container.ts`](src/container.ts)) running the same `../extractor` image on Cloudflare,
 and tries it first (`EXTRACTORS = "container,ytdlp,cobalt"`).
 
 - GitHub Actions: set the repository variable `USE_CONTAINERS` to `true`.
@@ -222,10 +222,17 @@ custom domain).
 
 ## Development
 
+The Worker is TypeScript (`src/*.ts`). Wrangler compiles it on `dev` and `deploy`, so there's
+no build step. `npm run typecheck` generates the Workers runtime types
+(`worker-configuration.d.ts`, not committed) and runs `tsc`; run `npm run types` once after
+`npm install` so your editor sees them. The bindings and secrets are typed by hand in
+[`src/types.ts`](src/types.ts), because the free and container setups have different bindings.
+
 ```bash
 cd worker
 npm install
-npm test                              # unit tests
+npm run typecheck                     # tsc against the Workers runtime types
+npm test                              # unit tests (Node runs the .ts files directly; Node 22.18 or newer)
 node test/e2e/run.mjs                 # end-to-end: wrangler dev with local R2/D1/Queues, mocked Telegram, yt-dlp service, cobalt
 node test/e2e/run.mjs --container     # option C: the container run locally in Docker (yt-dlp stubbed)
 cp .dev.vars.example .dev.vars && npx wrangler dev

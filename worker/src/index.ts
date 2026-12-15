@@ -5,18 +5,19 @@
 //   queue consumer        does the actual downloads, so the webhook answers instantly
 //   YtdlpContainer        Durable Object that runs yt-dlp on Cloudflare Containers
 
-import { isAuthorized, limits, linkSecret, webhookSecret } from './config.js';
-import { getStats, listRecent } from './db.js';
-import { processJob } from './job.js';
-import { signedUrl, verifySigned } from './links.js';
-import { PLATFORM_LABELS, extractLinks } from './platforms.js';
-import { fmtBytes } from './storage.js';
-import { tg } from './telegram.js';
+import { isAuthorized, limits, linkSecret, webhookSecret } from './config.ts';
+import { getStats, listRecent } from './db.ts';
+import { processJob } from './job.ts';
+import { signedUrl, verifySigned } from './links.ts';
+import { PLATFORM_LABELS, extractLinks } from './platforms.ts';
+import { fmtBytes } from './storage.ts';
+import { tg } from './telegram.ts';
+import type { Env, Job, TgMessage, TgUpdate } from './types.ts';
 
-export { YtdlpContainer } from './container.js';
+export { YtdlpContainer } from './container.ts';
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url);
     try {
       if (url.pathname === '/telegram' && request.method === 'POST') return await webhook(request, env, ctx);
@@ -26,33 +27,33 @@ export default {
       if (url.pathname === '/') return new Response('tg-video-dl worker is running\n');
       return new Response('Not found\n', { status: 404 });
     } catch (err) {
-      console.error('fetch error', err?.stack || err);
+      console.error('fetch error', err instanceof Error ? err.stack : err);
       return new Response('Internal error\n', { status: 500 });
     }
   },
 
-  async queue(batch, env) {
+  async queue(batch, env): Promise<void> {
     for (const msg of batch.messages) {
       try {
         await processJob(msg.body, env);
         msg.ack();
       } catch (err) {
         // processJob reports its own errors to the chat; this is for crashes (e.g. D1 down).
-        console.error('queue job crashed', err?.stack || err);
+        console.error('queue job crashed', err instanceof Error ? err.stack : err);
         msg.retry();
       }
     }
   },
-};
+} satisfies ExportedHandler<Env, Job>;
 
 // ---- webhook ----------------------------------------------------------------
 
-async function webhook(request, env, ctx) {
+async function webhook(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const expected = await webhookSecret(env);
   if (request.headers.get('x-telegram-bot-api-secret-token') !== expected) {
     return new Response('Forbidden\n', { status: 403 });
   }
-  let update;
+  let update: TgUpdate;
   try {
     update = await request.json();
   } catch {
@@ -64,17 +65,17 @@ async function webhook(request, env, ctx) {
     try {
       await handleMessage(msg, env, ctx, publicBase(request, env));
     } catch (err) {
-      console.error('handleMessage failed', err?.stack || err);
+      console.error('handleMessage failed', err instanceof Error ? err.stack : err);
     }
   }
   return new Response('ok');
 }
 
-function publicBase(request, env) {
+function publicBase(request: Request, env: Env): string {
   return env.PUBLIC_BASE_URL || new URL(request.url).origin;
 }
 
-async function handleMessage(msg, env, ctx, baseUrl) {
+async function handleMessage(msg: TgMessage, env: Env, ctx: ExecutionContext, baseUrl: string): Promise<unknown> {
   const bot = tg(env);
   const chatId = msg.chat.id;
   const text = msg.text || msg.caption || '';
@@ -107,7 +108,7 @@ async function handleMessage(msg, env, ctx, baseUrl) {
     const status = await bot.sendMessage(chatId, `⏳ Queued: ${link.label}`, {
       reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
     });
-    const job = {
+    const job: Job = {
       chatId,
       userId: msg.from?.id ?? null,
       replyTo: msg.message_id,
@@ -124,11 +125,11 @@ async function handleMessage(msg, env, ctx, baseUrl) {
   }
 }
 
-function supportedLine() {
+function supportedLine(): string {
   return `Supported: ${Object.values(PLATFORM_LABELS).join(', ')}`;
 }
 
-function helpText() {
+function helpText(): string {
   return (
     "Paste a link and I'll save the video to R2 and send it back here.\n\n" +
     `${supportedLine()}\n\n` +
@@ -137,7 +138,7 @@ function helpText() {
   );
 }
 
-async function statsText(env, msg) {
+async function statsText(env: Env, msg: TgMessage): Promise<string> {
   const s = await getStats(env.DB, msg.from?.id ?? null, msg.chat.id);
   const lines = [`Downloaded: ${s.total_success} (failed: ${s.total_failed})`, `Total size: ${fmtBytes(s.total_bytes)}`];
   const entries = Object.entries(s.by_platform);
@@ -148,14 +149,14 @@ async function statsText(env, msg) {
   return lines.join('\n');
 }
 
-const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const esc = (s: unknown): string => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-async function sendRecent(env, msg, baseUrl) {
+async function sendRecent(env: Env, msg: TgMessage, baseUrl: string) {
   const bot = tg(env);
   const rows = await listRecent(env.DB, msg.from?.id ?? null, msg.chat.id, 10);
   if (!rows.length) return bot.sendMessage(msg.chat.id, 'No downloads yet.');
   const { linkTtlSeconds } = limits(env);
-  const parts = [];
+  const parts: string[] = [];
   for (const r of rows) {
     const title = r.title || r.source_url;
     let line = `[${esc(r.platform)}] ${esc(title)}\n${esc(r.source_url)}`;
@@ -171,7 +172,7 @@ async function sendRecent(env, msg, baseUrl) {
 
 // ---- signed file links --------------------------------------------------------
 
-async function serveFile(request, env) {
+async function serveFile(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const key = await verifySigned(url, linkSecret(env));
   if (!key) return new Response('This link is invalid or has expired. Send /recent to the bot for a fresh one.\n', { status: 403 });
@@ -195,27 +196,29 @@ async function serveFile(request, env) {
     headers.set('content-length', String(obj.size));
     return new Response(null, { headers });
   }
-  if (!('body' in obj) || !obj.body) return new Response(null, { status: 304, headers }); // onlyIf not met
+  if (!('body' in obj)) return new Response(null, { status: 304, headers }); // onlyIf not met
+  const body = (obj as R2ObjectBody).body;
 
   if (hasRange && obj.range) {
-    let { offset, length, suffix } = obj.range;
-    if (suffix !== undefined) {
-      offset = obj.size - suffix;
-      length = suffix;
+    const range = obj.range as { offset?: number; length?: number; suffix?: number };
+    let { offset, length } = range;
+    if (range.suffix !== undefined) {
+      offset = obj.size - range.suffix;
+      length = range.suffix;
     }
     offset ??= 0;
     length ??= obj.size - offset;
     headers.set('content-range', `bytes ${offset}-${offset + length - 1}/${obj.size}`);
     headers.set('content-length', String(length));
-    return new Response(obj.body, { status: 206, headers });
+    return new Response(body, { status: 206, headers });
   }
   headers.set('content-length', String(obj.size));
-  return new Response(obj.body, { headers });
+  return new Response(body, { headers });
 }
 
 // ---- one-time webhook setup ------------------------------------------------------
 
-async function setupWebhook(request, env) {
+async function setupWebhook(request: Request, env: Env): Promise<Response> {
   const given = request.headers.get('x-setup-key') || '';
   const token = env.TELEGRAM_BOT_TOKEN || '';
   if (!token || given.length !== token.length || !timingSafeEqual(given, token)) {
@@ -236,7 +239,7 @@ async function setupWebhook(request, env) {
   return Response.json({ ok: true, webhook: `${base}/telegram`, result });
 }
 
-function timingSafeEqual(a, b) {
+function timingSafeEqual(a: string, b: string): boolean {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;

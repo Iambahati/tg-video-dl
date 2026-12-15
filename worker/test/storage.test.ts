@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PART_SIZE, TooLargeError, objectKey, pickExtension, putResponse } from '../src/storage.js';
+import { PART_SIZE, TooLargeError, objectKey, pickExtension, putResponse } from '../src/storage.ts';
 
 function fakeBucket() {
   const objects = new Map();

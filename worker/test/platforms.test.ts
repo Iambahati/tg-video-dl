@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { detectPlatform, extractLinks } from '../src/platforms.js';
+import { detectPlatform, extractLinks } from '../src/platforms.ts';
 
 test('detects the supported platforms and post IDs', () => {
   const cases = [

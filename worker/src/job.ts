@@ -1,24 +1,23 @@
 // One download job: resolve the link, save each media file to R2, log it in D1, and
 // send it back to the chat (as a Telegram upload when it fits, as a signed link otherwise).
 
-import { linkSecret, limits } from './config.js';
-import { findSaved, insertVideo, setFileId } from './db.js';
-import { UserFacingError, guessType, resolveMedia } from './extractors.js';
-import { signedUrl } from './links.js';
-import { TooLargeError, contentTypeFor, fmtBytes, objectKey, pickExtension, putResponse, sha256Hex } from './storage.js';
-import { BOT_UPLOAD_LIMIT, fileIdOf, tg } from './telegram.js';
+import { linkSecret, limits } from './config.ts';
+import { findSaved, insertVideo, setFileId } from './db.ts';
+import { UserFacingError, guessType, resolveMedia } from './extractors.ts';
+import { signedUrl } from './links.ts';
+import { TooLargeError, contentTypeFor, fmtBytes, objectKey, pickExtension, putResponse, sha256Hex } from './storage.ts';
+import { BOT_UPLOAD_LIMIT, fileIdOf, tg } from './telegram.ts';
+import type { UploadFile } from './telegram.ts';
+import type { Env, Job, MediaKind, SavedRow, TgMessage } from './types.ts';
+
+export type JobResult = { cached: boolean; count: number } | { error: string };
 
 const PHOTO_LIMIT = 10 * 1024 * 1024; // sendPhoto cap
 
-/**
- * @param {{chatId:number, userId:number|null, replyTo:number, statusId:number|null,
- *          link:{platform:string,label:string,postId:string|null,url:string,direct?:boolean},
- *          sourceUrl:string, baseUrl:string}} job
- */
-export async function processJob(job, env) {
+export async function processJob(job: Job, env: Env): Promise<JobResult> {
   const bot = tg(env);
   const { chatId, link } = job;
-  const status = (text) => (job.statusId ? bot.editMessageText(chatId, job.statusId, text) : null);
+  const status = (text: string) => (job.statusId ? bot.editMessageText(chatId, job.statusId, text) : null);
 
   try {
     // Already saved? Re-send the stored copy instead of downloading again.
@@ -36,7 +35,7 @@ export async function processJob(job, env) {
     const picked = items.slice(0, maxItems);
     const hash = await sha256Hex(link.url);
 
-    const rows = [];
+    const rows: SavedRow[] = [];
     for (let i = 0; i < picked.length; i++) {
       const item = picked[i];
       await status(picked.length > 1 ? `⬇️ Saving ${i + 1} of ${picked.length} to R2…` : '⬇️ Saving to R2…');
@@ -57,7 +56,7 @@ export async function processJob(job, env) {
           ...(meta.title ? { title: meta.title.slice(0, 200) } : {}),
         },
       });
-      const row = {
+      const row: SavedRow = {
         telegram_user_id: job.userId,
         chat_id: chatId,
         source_url: job.sourceUrl,
@@ -89,7 +88,7 @@ export async function processJob(job, env) {
         : err instanceof TooLargeError
           ? `${err.message} Raise MAX_FILESIZE_MB if you want it anyway.`
           : 'Something went wrong while saving that. Check the Worker logs (wrangler tail).';
-    console.error('job failed', job.sourceUrl, err?.stack || err);
+    console.error('job failed', job.sourceUrl, err instanceof Error ? err.stack : err);
     await insertVideo(env.DB, {
       telegram_user_id: job.userId,
       chat_id: chatId,
@@ -97,7 +96,7 @@ export async function processJob(job, env) {
       normalized_url: link.url,
       platform: link.label,
       status: 'failed',
-      error_message: String(err?.message || err).slice(0, 500),
+      error_message: String(err instanceof Error ? err.message : err).slice(0, 500),
     }).catch(() => {});
     if (job.statusId) await bot.editMessageText(chatId, job.statusId, `❌ ${msg}`);
     else await bot.sendMessage(chatId, `❌ ${msg}`, { reply_parameters: { message_id: job.replyTo } });
@@ -105,8 +104,9 @@ export async function processJob(job, env) {
   }
 }
 
-async function fetchMedia(url) {
-  let res;
+async function fetchMedia(url: string | undefined): Promise<Response> {
+  if (!url) throw new UserFacingError('The extractor returned no media link.');
+  let res: Response;
   try {
     res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 tg-video-dl' } });
   } catch {
@@ -116,19 +116,19 @@ async function fetchMedia(url) {
   return res;
 }
 
-async function allExist(bucket, rows) {
+async function allExist(bucket: R2Bucket, rows: SavedRow[]): Promise<boolean> {
   for (const r of rows) if (!(await bucket.head(r.r2_key))) return false;
   return true;
 }
 
 /** Sends each saved row to the chat and remembers Telegram's file_id for instant re-sends. */
-export async function deliver(job, env, rows) {
+export async function deliver(job: Job, env: Env, rows: SavedRow[]): Promise<void> {
   const bot = tg(env);
   const { linkTtlSeconds } = limits(env);
   const secret = linkSecret(env);
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    const kind = guessType(row.r2_key, row.content_type) || 'document';
+    const kind: MediaKind = guessType(row.r2_key, row.content_type) || 'document';
     const watch = await signedUrl(job.baseUrl, row.r2_key, secret, { ttlSeconds: linkTtlSeconds });
     const download = await signedUrl(job.baseUrl, row.r2_key, secret, { ttlSeconds: linkTtlSeconds, download: true });
     const buttons = canUseButtons(job.baseUrl)
@@ -148,7 +148,7 @@ export async function deliver(job, env, rows) {
       continue;
     }
 
-    let sent = null;
+    let sent: TgMessage | null = null;
     if (row.telegram_file_id) {
       sent = await bot.sendMedia(kind, job.chatId, row.telegram_file_id, extra).catch(() => null);
     }
@@ -156,7 +156,7 @@ export async function deliver(job, env, rows) {
       const obj = await env.BUCKET.get(row.r2_key);
       if (!obj) throw new Error(`R2 object missing: ${row.r2_key}`);
       const blob = new Blob([await obj.arrayBuffer()], { type: row.content_type || 'application/octet-stream' });
-      const media = { blob, filename: row.r2_key.split('/').pop() };
+      const media: UploadFile = { blob, filename: row.r2_key.split('/').pop() || 'file' };
       try {
         sent = await bot.sendMedia(kind, job.chatId, media, extra);
       } catch (e) {
@@ -170,7 +170,7 @@ export async function deliver(job, env, rows) {
   }
 }
 
-function captionFor(job, row, i, n) {
+function captionFor(job: Job, row: SavedRow, i: number, n: number): string {
   const head = `${job.link.label}${n > 1 ? ` (${i + 1}/${n})` : ''}`;
   const title = row.title ? `\n${row.title}` : '';
   const text = `${head}${title}\n${job.sourceUrl}`;
@@ -178,7 +178,7 @@ function captionFor(job, row, i, n) {
 }
 
 // Telegram only accepts https URL buttons on public hosts.
-function canUseButtons(baseUrl) {
+function canUseButtons(baseUrl: string): boolean {
   try {
     const u = new URL(baseUrl);
     return u.protocol === 'https:' && !/^(localhost|127\.|10\.|192\.168\.)/.test(u.hostname);

@@ -1,9 +1,11 @@
 // D1 queries. Mirrors db.py so /stats and /recent behave like the Python bot.
 
+import type { SavedRow, VideoRow } from './types.ts';
+
 const now = () => new Date().toISOString();
 
-export async function insertVideo(db, row) {
-  const cols = [
+export async function insertVideo(db: D1Database, row: VideoRow): Promise<number | undefined> {
+  const cols: (keyof VideoRow)[] = [
     'telegram_user_id',
     'chat_id',
     'source_url',
@@ -31,33 +33,38 @@ export async function insertVideo(db, row) {
   return res.meta?.last_row_id;
 }
 
-export async function setFileId(db, id, fileId) {
+export async function setFileId(db: D1Database, id: number, fileId: string): Promise<void> {
   await db.prepare('UPDATE videos SET telegram_file_id = ? WHERE id = ?').bind(fileId, id).run();
 }
 
 /** Successful saves of the same post, oldest first per media item. */
-export async function findSaved(db, normalizedUrl) {
+export async function findSaved(db: D1Database, normalizedUrl: string): Promise<SavedRow[]> {
   const { results } = await db
     .prepare(
       `SELECT * FROM videos WHERE normalized_url = ? AND status = 'success' AND r2_key IS NOT NULL
        ORDER BY created_at DESC, media_index ASC`
     )
     .bind(normalizedUrl)
-    .all();
+    .all<SavedRow>();
   if (!results.length) return [];
   // Keep only the newest save of each media item.
-  const seen = new Set();
+  const seen = new Set<number>();
   return results
-    .filter((r) => (seen.has(r.media_index) ? false : seen.add(r.media_index)))
-    .sort((a, b) => a.media_index - b.media_index);
+    .filter((r) => {
+      const i = r.media_index ?? 0;
+      if (seen.has(i)) return false;
+      seen.add(i);
+      return true;
+    })
+    .sort((a, b) => (a.media_index ?? 0) - (b.media_index ?? 0));
 }
 
 // Channel posts have no sender, so fall back to the chat when there's no user ID.
-function owner(userId, chatId) {
+function owner(userId: number | null, chatId: number): [string, number] {
   return userId != null ? ['telegram_user_id = ?', userId] : ['chat_id = ?', chatId];
 }
 
-export async function getStats(db, userId, chatId) {
+export async function getStats(db: D1Database, userId: number | null, chatId: number) {
   const [where, val] = owner(userId, chatId);
   const row = await db
     .prepare(
@@ -68,7 +75,7 @@ export async function getStats(db, userId, chatId) {
        FROM videos WHERE ${where}`
     )
     .bind(val)
-    .first();
+    .first<{ total_success: number; total_failed: number; total_bytes: number }>();
   const { results } = await db
     .prepare(
       `SELECT platform, COUNT(*) AS count FROM videos
@@ -76,7 +83,7 @@ export async function getStats(db, userId, chatId) {
        GROUP BY platform ORDER BY count DESC`
     )
     .bind(val)
-    .all();
+    .all<{ platform: string; count: number }>();
   return {
     total_success: row?.total_success ?? 0,
     total_failed: row?.total_failed ?? 0,
@@ -85,7 +92,7 @@ export async function getStats(db, userId, chatId) {
   };
 }
 
-export async function listRecent(db, userId, chatId, limit = 10) {
+export async function listRecent(db: D1Database, userId: number | null, chatId: number, limit = 10): Promise<VideoRow[]> {
   const [where, val] = owner(userId, chatId);
   const { results } = await db
     .prepare(
@@ -93,6 +100,6 @@ export async function listRecent(db, userId, chatId, limit = 10) {
        ORDER BY id DESC LIMIT ?`
     )
     .bind(val, limit)
-    .all();
+    .all<VideoRow>();
   return results;
 }

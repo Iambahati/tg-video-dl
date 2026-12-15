@@ -1,6 +1,15 @@
 // Link detection and normalisation for the supported platforms.
 
-const PLATFORMS = [
+import type { Link, TgMessage } from './types.ts';
+
+interface Platform {
+  name: string;
+  label: string;
+  hosts: string[];
+  id: (u: URL) => string | undefined;
+}
+
+const PLATFORMS: Platform[] = [
   {
     name: 'twitter',
     label: 'X / Twitter',
@@ -36,18 +45,18 @@ const PLATFORMS = [
 ];
 
 // Direct media links (no extractor needed), e.g. a video.twimg.com CDN URL.
-const DIRECT_HOSTS = { 'video.twimg.com': 'twitter', 'pbs.twimg.com': 'twitter' };
+const DIRECT_HOSTS: Record<string, string> = { 'video.twimg.com': 'twitter', 'pbs.twimg.com': 'twitter' };
 
 const URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
 
-function hostMatches(hostname, hosts) {
+function hostMatches(hostname: string, hosts: string[]): boolean {
   const h = hostname.toLowerCase().replace(/^(www|mobile|m)\./, '');
   return hosts.some((d) => h === d || h.endsWith('.' + d));
 }
 
 /** Returns platform info for a URL string, or null if unsupported. */
-export function detectPlatform(raw) {
-  let u;
+export function detectPlatform(raw: string): Link | null {
+  let u: URL;
   try {
     u = new URL(raw);
   } catch {
@@ -56,7 +65,7 @@ export function detectPlatform(raw) {
   if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
   const direct = DIRECT_HOSTS[u.hostname.toLowerCase()];
   if (direct) {
-    const label = PLATFORMS.find((p) => p.name === direct).label;
+    const label = PLATFORMS.find((p) => p.name === direct)?.label ?? direct;
     const clean = new URL(u.toString());
     clean.hash = '';
     return { platform: direct, label, postId: null, url: clean.toString(), direct: true };
@@ -70,7 +79,7 @@ export function detectPlatform(raw) {
 }
 
 /** Canonical form used for de-duplication (tracking params stripped, mirror hosts mapped back). */
-export function normalizeUrl(u, platform) {
+export function normalizeUrl(u: URL | string, platform: string): string {
   const url = new URL(u.toString());
   url.protocol = 'https:';
   url.hash = '';
@@ -94,7 +103,7 @@ export function normalizeUrl(u, platform) {
  * Finds supported links in a Telegram message (text/caption plus url entities).
  * Returns de-duplicated detectPlatform() results, in order.
  */
-export function extractLinks(message) {
+export function extractLinks(message: TgMessage): Link[] {
   const text = message.text || message.caption || '';
   const candidates = [...text.matchAll(URL_RE)].map((m) => m[0].replace(/[),.!?\]]+$/, ''));
   const entities = message.entities || message.caption_entities || [];
@@ -106,8 +115,8 @@ export function extractLinks(message) {
       if (!/^https?:\/\//i.test(s)) candidates.push('https://' + s);
     }
   }
-  const seen = new Set();
-  const out = [];
+  const seen = new Set<string>();
+  const out: Link[] = [];
   for (const c of candidates) {
     const d = detectPlatform(c);
     if (d && !seen.has(d.url)) {
@@ -119,8 +128,8 @@ export function extractLinks(message) {
 }
 
 // Telegram entity offsets are in UTF-16 code units, which is also how JS strings index.
-function sliceUtf16(text, offset, length) {
+function sliceUtf16(text: string, offset: number, length: number): string {
   return text.slice(offset, offset + length);
 }
 
-export const PLATFORM_LABELS = Object.fromEntries(PLATFORMS.map((p) => [p.name, p.label]));
+export const PLATFORM_LABELS: Record<string, string> = Object.fromEntries(PLATFORMS.map((p) => [p.name, p.label]));

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { signedUrl, verifySigned } from '../src/links.js';
+import { signedUrl, verifySigned } from '../src/links.ts';
 
 test('signed links verify, and reject tampering and expiry', async () => {
   const now = Date.UTC(2026, 11, 15);

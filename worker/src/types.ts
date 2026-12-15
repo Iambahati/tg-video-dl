@@ -1,0 +1,135 @@
+// Shared types: the Worker's bindings and secrets, queue jobs, D1 rows and the parts of
+// Telegram's Bot API this bot reads.
+
+import type { YtdlpContainer } from './container.ts';
+
+export interface Env {
+  // Bindings (wrangler.toml)
+  BUCKET: R2Bucket;
+  DB: D1Database;
+  JOBS?: Queue<Job>;
+  /** Only with containers (npm run deploy:containers). */
+  YTDLP_CONTAINER?: DurableObjectNamespace<YtdlpContainer>;
+
+  // Vars (wrangler.toml [vars])
+  EXTRACTORS?: string;
+  CONTAINER_INSTANCE?: string;
+  VIDEO_QUALITY?: string;
+  MAX_FILESIZE_MB?: string;
+  LINK_TTL_DAYS?: string;
+  MAX_ITEMS_PER_POST?: string;
+  ALLOWED_CHAT_IDS?: string;
+
+  // Secrets
+  TELEGRAM_BOT_TOKEN: string;
+  ALLOWED_USER_ID?: string;
+  YTDLP_API_URL?: string;
+  YTDLP_API_KEY?: string;
+  YTDLP_COOKIES?: string;
+  COBALT_API_URL?: string;
+  COBALT_API_KEY?: string;
+  WEBHOOK_SECRET?: string;
+  LINK_SECRET?: string;
+  PUBLIC_BASE_URL?: string;
+  /** Tests point this at a mock Telegram API. */
+  TELEGRAM_API_BASE?: string;
+}
+
+export interface Link {
+  platform: string;
+  label: string;
+  postId: string | null;
+  url: string;
+  direct?: boolean;
+}
+
+export interface Job {
+  chatId: number;
+  userId: number | null;
+  replyTo: number;
+  statusId: number | null;
+  link: Link;
+  sourceUrl: string;
+  baseUrl: string;
+}
+
+export type MediaKind = 'video' | 'photo' | 'audio' | 'document';
+
+export interface MediaMeta {
+  title?: string | null;
+  uploader?: string | null;
+  duration?: number | null;
+  width?: number | null;
+  height?: number | null;
+  uploadDate?: string | null;
+}
+
+/** One file to save: either a URL to fetch or a response that is already streaming. */
+export interface MediaItem {
+  url?: string;
+  response?: Response;
+  filename?: string;
+  type: MediaKind;
+  meta?: MediaMeta;
+}
+
+/** A row of the D1 `videos` table (migrations/0001_videos.sql). */
+export interface VideoRow {
+  id?: number;
+  telegram_user_id?: number | null;
+  chat_id?: number | null;
+  source_url?: string | null;
+  normalized_url?: string | null;
+  platform?: string | null;
+  title?: string | null;
+  uploader?: string | null;
+  duration_seconds?: number | null;
+  filesize_bytes?: number | null;
+  resolution?: string | null;
+  upload_date?: string | null;
+  telegram_file_id?: string | null;
+  r2_key?: string | null;
+  content_type?: string | null;
+  media_index?: number;
+  status: 'success' | 'failed';
+  error_message?: string | null;
+  created_at?: string;
+}
+
+/** A saved row: has an R2 object. */
+export type SavedRow = VideoRow & { r2_key: string };
+
+// ---- Telegram Bot API (only the fields this bot uses) ----
+
+export interface TgEntity {
+  type: string;
+  offset: number;
+  length: number;
+  url?: string;
+}
+
+export interface TgFile {
+  file_id: string;
+}
+
+export interface TgMessage {
+  message_id: number;
+  date?: number;
+  chat: { id: number; type: string };
+  from?: { id: number };
+  text?: string;
+  caption?: string;
+  entities?: TgEntity[];
+  caption_entities?: TgEntity[];
+  video?: TgFile;
+  photo?: TgFile[];
+  animation?: TgFile;
+  document?: TgFile;
+  audio?: TgFile;
+}
+
+export interface TgUpdate {
+  update_id: number;
+  message?: TgMessage;
+  channel_post?: TgMessage;
+}
