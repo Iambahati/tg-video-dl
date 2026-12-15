@@ -1,0 +1,172 @@
+// Turns a post URL into downloadable media. Workers can't run yt-dlp, so this calls an
+// extractor service you host: cobalt (recommended) and/or the small yt-dlp service in
+// ./ytdlp-service. EXTRACTORS sets the order they are tried in, e.g. "cobalt,ytdlp".
+
+export class UserFacingError extends Error {
+  constructor(message, { retryable = false } = {}) {
+    super(message);
+    this.userMessage = message;
+    this.retryable = retryable;
+  }
+}
+
+const COBALT_ERRORS = {
+  'error.api.link.invalid': "That link doesn't look like a post I can download.",
+  'error.api.link.unsupported': "That link isn't supported yet.",
+  'error.api.service.unsupported': "That site isn't supported.",
+  'error.api.content.post.private': 'That post is private, so it can\'t be downloaded.',
+  'error.api.content.post.unavailable': 'That post is unavailable (deleted, region-locked or private).',
+  'error.api.content.post.age': 'That post is age-restricted and needs a logged-in session.',
+  'error.api.content.video.unavailable': 'That video is unavailable.',
+  'error.api.content.too_long': 'That video is longer than the extractor allows.',
+  'error.api.fetch.empty': 'The post had no downloadable media.',
+  'error.api.fetch.fail': 'The platform refused the request. Try again in a minute.',
+  'error.api.fetch.critical': 'The extractor hit an error talking to the platform.',
+  'error.api.fetch.rate': 'The platform is rate-limiting the extractor. Try again later.',
+  'error.api.rate_exceeded': 'The extractor is rate-limiting us. Try again in a minute.',
+  'error.api.auth.key.missing': 'The extractor needs an API key (set COBALT_API_KEY).',
+  'error.api.auth.key.invalid': 'The extractor rejected the API key (check COBALT_API_KEY).',
+  'error.api.auth.key.not_found': 'The extractor rejected the API key (check COBALT_API_KEY).',
+};
+
+/**
+ * @returns {Promise<{items: Array<{url?: string, response?: Response, filename?: string, type: string}>, via: string}>}
+ */
+export async function resolveMedia(link, env) {
+  if (link.direct) {
+    const name = new URL(link.url).pathname.split('/').pop();
+    return { items: [{ url: link.url, filename: name, type: guessType(name) || 'video' }], via: 'direct' };
+  }
+  const order = (env.EXTRACTORS || 'cobalt')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  let lastErr;
+  for (const name of order) {
+    const fn = EXTRACTORS[name];
+    if (!fn) continue;
+    if (!isConfigured(name, env)) continue;
+    try {
+      const items = await fn(link, env);
+      if (items.length) return { items, via: name };
+      lastErr = new UserFacingError('The post had no downloadable media.');
+    } catch (err) {
+      lastErr = err;
+      // A private/unsupported post won't work with another extractor either; stop early.
+      if (err instanceof UserFacingError && !err.retryable && err.final) break;
+    }
+  }
+  if (!lastErr) throw new UserFacingError('No extractor is configured. Set COBALT_API_URL or YTDLP_API_URL.');
+  throw lastErr;
+}
+
+function isConfigured(name, env) {
+  if (name === 'cobalt') return !!env.COBALT_API_URL;
+  if (name === 'ytdlp') return !!env.YTDLP_API_URL;
+  return false;
+}
+
+const EXTRACTORS = { cobalt: viaCobalt, ytdlp: viaYtdlp };
+
+async function viaCobalt(link, env) {
+  const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
+  if (env.COBALT_API_KEY) headers.Authorization = `Api-Key ${env.COBALT_API_KEY}`;
+  let res;
+  try {
+    res = await fetch(env.COBALT_API_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        url: link.url,
+        videoQuality: env.VIDEO_QUALITY || '1080',
+        filenameStyle: 'basic',
+        downloadMode: 'auto',
+      }),
+    });
+  } catch (e) {
+    throw new UserFacingError("Couldn't reach the cobalt extractor.", { retryable: true });
+  }
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new UserFacingError(`The cobalt extractor returned an unexpected response (HTTP ${res.status}).`, {
+      retryable: true,
+    });
+  }
+  switch (data.status) {
+    case 'tunnel':
+    case 'redirect':
+    case 'stream': // older cobalt versions
+      return [{ url: data.url, filename: data.filename, type: guessType(data.filename) || 'video' }];
+    case 'picker':
+      return (data.picker || []).map((p) => ({ url: p.url, type: p.type === 'photo' ? 'photo' : 'video' }));
+    case 'error': {
+      const code = data.error?.code || data.text || 'unknown';
+      const msg = COBALT_ERRORS[code] || `The extractor couldn't get that post (${code}).`;
+      const err = new UserFacingError(msg, { retryable: /fetch\.(fail|rate)|rate_exceeded/.test(code) });
+      err.final = /content\.post|link\.(invalid|unsupported)|service\.unsupported/.test(code);
+      throw err;
+    }
+    default:
+      // "local-processing" (v11+) needs the client to merge streams with ffmpeg, which a Worker can't do.
+      throw new UserFacingError(
+        `The extractor returned "${data.status}", which needs local processing. The yt-dlp fallback can handle it.`
+      );
+  }
+}
+
+async function viaYtdlp(link, env) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (env.YTDLP_API_KEY) headers.Authorization = `Bearer ${env.YTDLP_API_KEY}`;
+  let res;
+  try {
+    res = await fetch(new URL('/download', env.YTDLP_API_URL).toString(), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: link.url, maxHeight: Number(env.VIDEO_QUALITY) || 1080 }),
+    });
+  } catch {
+    throw new UserFacingError("Couldn't reach the yt-dlp service.", { retryable: true });
+  }
+  if (!res.ok) {
+    let detail = '';
+    try {
+      detail = (await res.json()).error || '';
+    } catch {}
+    throw new UserFacingError(
+      `The yt-dlp service couldn't get that post${detail ? `: ${detail}` : ` (HTTP ${res.status})`}.`,
+      { retryable: res.status >= 500 }
+    );
+  }
+  const h = (name) => {
+    const v = res.headers.get(name);
+    if (!v) return null;
+    try {
+      return decodeURIComponent(v);
+    } catch {
+      return v;
+    }
+  };
+  const filename = h('x-filename') || undefined;
+  const meta = {
+    title: h('x-title'),
+    uploader: h('x-uploader'),
+    duration: Number(h('x-duration')) || null,
+    width: Number(h('x-width')) || null,
+    height: Number(h('x-height')) || null,
+    uploadDate: h('x-upload-date'),
+  };
+  return [{ response: res, filename, meta, type: guessType(filename, res.headers.get('content-type')) || 'video' }];
+}
+
+export function guessType(filename, contentType) {
+  const ct = (contentType || '').toLowerCase();
+  if (ct.startsWith('image/')) return 'photo';
+  if (ct.startsWith('video/')) return 'video';
+  const ext = (filename || '').split('.').pop().toLowerCase();
+  if (['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(ext)) return 'photo';
+  if (['mp4', 'mov', 'webm', 'mkv', 'm4v'].includes(ext)) return 'video';
+  if (['mp3', 'm4a', 'opus', 'ogg'].includes(ext)) return 'audio';
+  return null;
+}

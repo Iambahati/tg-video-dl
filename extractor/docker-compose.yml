@@ -1,0 +1,30 @@
+# Extractors for the Cloudflare Worker. Run with: docker compose up -d
+# Then expose them over HTTPS (e.g. a Cloudflare Tunnel) and put the URLs in the Worker secrets.
+services:
+  cobalt:
+    image: ghcr.io/imputnet/cobalt:11
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    environment:
+      # The public HTTPS URL cobalt is reachable at (must end with /).
+      API_URL: "https://cobalt.example.com/"
+      API_KEY_URL: "file:///keys.json"
+      API_AUTH_REQUIRED: 1
+    volumes:
+      - ./keys.json:/keys.json:ro
+      # Optional, for posts that need a logged-in session:
+      # - ./cookies.json:/cookies.json:ro
+    # environment: COOKIE_PATH: "/cookies.json"
+
+  ytdlp:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      API_KEY: "${YTDLP_API_KEY:?set YTDLP_API_KEY in .env}"
+      MAX_FILESIZE_MB: "500"
+      # COOKIES_FILE: /cookies.txt
+    # volumes:
+    #   - ./cookies.txt:/cookies.txt:ro

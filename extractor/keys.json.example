@@ -1,0 +1,6 @@
+{
+  "replace-with-a-uuid-from-node-e-console.log(crypto.randomUUID())": {
+    "name": "tg-video-dl-worker",
+    "limit": "unlimited"
+  }
+}

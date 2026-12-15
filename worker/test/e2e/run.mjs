@@ -1,0 +1,272 @@
+// End-to-end check against `wrangler dev` (local R2, D1 and Queues), with Telegram and
+// cobalt replaced by a local mock. Run: node test/e2e/run.mjs   (from worker/)
+import { createServer } from 'node:http';
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import assert from 'node:assert/strict';
+
+const MOCK_PORT = 9911;
+const WORKER_PORT = 8799;
+const TOKEN = '123:TEST';
+const USER = 555;
+const MB = 1024 * 1024;
+
+// ---- mock Telegram + cobalt + media CDN -------------------------------------------
+const calls = [];
+let nextId = 100;
+const media = (size) => {
+  const b = Buffer.alloc(size);
+  for (let i = 0; i < size; i++) b[i] = i % 251;
+  return b;
+};
+const SMALL = media(2 * MB);
+const BIG = media(60 * MB);
+
+const mock = createServer(async (req, res) => {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const body = Buffer.concat(chunks);
+  const url = new URL(req.url, 'http://x');
+  const json = (o, code = 200) => {
+    res.writeHead(code, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(o));
+  };
+
+  if (url.pathname.startsWith(`/bot${TOKEN}/`)) {
+    const method = url.pathname.split('/').pop();
+    const ct = req.headers['content-type'] || '';
+    const params = ct.includes('json') ? JSON.parse(body.toString()) : { multipart: true, bytes: body.length };
+    if (ct.includes('multipart')) {
+      const m = body.toString('latin1').match(/name="chat_id"\r\n\r\n([^\r]+)/);
+      params.chat_id = m && m[1];
+      params.uploadField = body.toString('latin1').match(/name="(video|photo|document)"; filename="([^"]+)"/)?.slice(1);
+    }
+    calls.push({ method, params });
+    const message_id = nextId++;
+    if (method === 'sendVideo') return json({ ok: true, result: { message_id, video: { file_id: `FILE_${message_id}` } } });
+    if (method === 'sendPhoto') return json({ ok: true, result: { message_id, photo: [{ file_id: `PHOTO_${message_id}` }] } });
+    return json({ ok: true, result: { message_id } });
+  }
+
+  if (url.pathname === '/cobalt/') {
+    assert.equal(req.headers.authorization, 'Api-Key test-key');
+    const { url: link } = JSON.parse(body.toString());
+    if (link.includes('/status/1')) return json({ status: 'tunnel', url: `http://127.0.0.1:${MOCK_PORT}/media/small-chunked`, filename: 'twitter_1.mp4' });
+    if (link.includes('/video/2')) return json({ status: 'tunnel', url: `http://127.0.0.1:${MOCK_PORT}/media/big`, filename: 'tiktok_2.mp4' });
+    if (link.includes('/p/PICK')) return json({ status: 'picker', picker: [
+      { type: 'photo', url: `http://127.0.0.1:${MOCK_PORT}/media/photo` },
+      { type: 'video', url: `http://127.0.0.1:${MOCK_PORT}/media/small` },
+    ] });
+    return json({ status: 'error', error: { code: 'error.api.content.post.private' } });
+  }
+
+  if (url.pathname === '/media/small') {
+    res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': SMALL.length });
+    return res.end(SMALL);
+  }
+  if (url.pathname === '/media/small-chunked') {
+    res.writeHead(200, { 'content-type': 'video/mp4' }); // no length: exercises multipart path
+    return res.end(SMALL);
+  }
+  if (url.pathname === '/media/big') {
+    res.writeHead(200, { 'content-type': 'video/mp4' });
+    return res.end(BIG);
+  }
+  if (url.pathname === '/media/photo') {
+    res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': 5000 });
+    return res.end(media(5000));
+  }
+  res.writeHead(404);
+  res.end();
+});
+await new Promise((r) => mock.listen(MOCK_PORT, '127.0.0.1', r));
+
+// ---- wrangler dev ------------------------------------------------------------------
+const persist = mkdtempSync(join(tmpdir(), 'tgvdl-'));
+const devVars = '.dev.vars';
+const hadDevVars = existsSync(devVars);
+const oldDevVars = hadDevVars ? readFileSync(devVars, 'utf8') : null;
+writeFileSync(
+  devVars,
+  [
+    `TELEGRAM_BOT_TOKEN=${TOKEN}`,
+    `ALLOWED_USER_ID=${USER}`,
+    `TELEGRAM_API_BASE=http://127.0.0.1:${MOCK_PORT}`,
+    `COBALT_API_URL=http://127.0.0.1:${MOCK_PORT}/cobalt/`,
+    'COBALT_API_KEY=test-key',
+    'PUBLIC_BASE_URL=https://tg-video-dl.example.workers.dev',
+  ].join('\n')
+);
+execFileSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'tg-video-dl', '--local', '--persist-to', persist], {
+  stdio: 'ignore',
+  env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' },
+});
+const dev = spawn('npx', ['wrangler', 'dev', '--port', String(WORKER_PORT), '--persist-to', persist, '--ip', '127.0.0.1'], {
+  env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+  detached: true, // own process group, so the whole wrangler/workerd tree can be stopped
+});
+let devLog = '';
+dev.stdout.on('data', (d) => (devLog += d));
+dev.stderr.on('data', (d) => (devLog += d));
+
+const base = `http://127.0.0.1:${WORKER_PORT}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, ms = 30000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = await fn().catch(() => null);
+    if (v) return v;
+    await sleep(250);
+  }
+  throw new Error('timed out');
+}
+
+const secret = createHash('sha256').update(`webhook:${TOKEN}`).digest('hex').slice(0, 48);
+let updateId = 1;
+const send = (message, headers = {}) =>
+  fetch(`${base}/telegram`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': secret, ...headers },
+    body: JSON.stringify({ update_id: updateId++, message: { message_id: updateId, date: 0, chat: { id: USER, type: 'private' }, from: { id: USER }, ...message } }),
+  });
+const callsSince = (n) => calls.slice(n);
+const results = [];
+const check = async (name, fn) => {
+  try {
+    await fn();
+    results.push(['ok', name]);
+  } catch (e) {
+    results.push(['FAIL', name, e.message]);
+  }
+};
+
+try {
+  await waitFor(async () => (await fetch(base + '/')).ok, 60000);
+
+  await check('rejects a webhook without the secret', async () => {
+    const r = await send({ text: '/start' }, { 'x-telegram-bot-api-secret-token': 'nope' });
+    assert.equal(r.status, 403);
+  });
+
+  await check('ignores strangers, but tells them their ID on /start', async () => {
+    const n = calls.length;
+    await fetch(`${base}/telegram`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': secret },
+      body: JSON.stringify({ update_id: 99, message: { message_id: 1, chat: { id: 777, type: 'private' }, from: { id: 777 }, text: 'https://x.com/a/status/1' } }),
+    });
+    await sleep(500);
+    assert.equal(callsSince(n).length, 0);
+    await fetch(`${base}/telegram`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': secret },
+      body: JSON.stringify({ update_id: 100, message: { message_id: 2, chat: { id: 777, type: 'private' }, from: { id: 777 }, text: '/start' } }),
+    });
+    await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /private/.test(c.params.text)));
+  });
+
+  await check('small tweet video: saved to R2, uploaded with sendVideo, buttons attached', async () => {
+    const n = calls.length;
+    const r = await send({ text: 'save this https://x.com/someone/status/1?s=20' });
+    assert.equal(r.status, 200);
+    const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'));
+    assert.equal(v.params.multipart, true);
+    assert.ok(v.params.bytes > 2 * MB, 'upload body should contain the 2 MB file');
+    assert.equal(v.params.uploadField[0], 'video');
+    assert.ok(callsSince(n).some((c) => c.method === 'deleteMessage'), 'status message cleaned up');
+  });
+
+  let watchUrl;
+  await check('same link again: re-sent from cache by file_id, no new download', async () => {
+    const n = calls.length;
+    await send({ text: 'https://twitter.com/someone/status/1' });
+    const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'));
+    assert.equal(v.params.video, 'FILE_' + v.params.video.split('_')[1]);
+    assert.ok(!v.params.multipart);
+    watchUrl = v.params.reply_markup.inline_keyboard[0][0].url;
+  });
+
+  await check('signed link streams the file with Range support; bad signature is refused', async () => {
+    const local = new URL(watchUrl);
+    const u = `${base}${local.pathname}${local.search}`;
+    const full = await fetch(u);
+    assert.equal(full.status, 200);
+    const buf = Buffer.from(await full.arrayBuffer());
+    assert.equal(buf.length, SMALL.length);
+    assert.ok(buf.equals(SMALL));
+    const part = await fetch(u, { headers: { range: 'bytes=100-199' } });
+    assert.equal(part.status, 206);
+    assert.equal(part.headers.get('content-range'), `bytes 100-199/${SMALL.length}`);
+    assert.ok(Buffer.from(await part.arrayBuffer()).equals(SMALL.subarray(100, 200)));
+    const bad = await fetch(u.replace(/sig=[^&]+/, 'sig=xxx'));
+    assert.equal(bad.status, 403);
+  });
+
+  await check('60 MB TikTok: stored in R2, sent as a link (over the 50 MB bot limit)', async () => {
+    const n = calls.length;
+    await send({ text: 'https://www.tiktok.com/@u/video/2' });
+    const m = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /over Telegram/.test(c.params.text || '')), 60000);
+    const dl = m.params.reply_markup.inline_keyboard[0][1].url;
+    const local = new URL(dl);
+    const head = await fetch(`${base}${local.pathname}${local.search}`, { method: 'HEAD' });
+    assert.equal(Number(head.headers.get('content-length')), BIG.length);
+    assert.match(head.headers.get('content-disposition'), /^attachment/);
+    assert.ok(!callsSince(n).some((c) => c.method === 'sendVideo'));
+  });
+
+  await check('Instagram carousel: photo + video both saved and sent', async () => {
+    const n = calls.length;
+    await send({ text: 'https://www.instagram.com/p/PICK/' });
+    await waitFor(async () => callsSince(n).some((c) => c.method === 'sendPhoto') && callsSince(n).some((c) => c.method === 'sendVideo'));
+  });
+
+  await check('private post: clear error in the status message', async () => {
+    const n = calls.length;
+    await send({ text: 'https://www.instagram.com/reel/PRIVATE1/' });
+    const e = await waitFor(async () => callsSince(n).find((c) => c.method === 'editMessageText' && c.params.text.startsWith('❌')));
+    assert.match(e.params.text, /private/);
+  });
+
+  await check('/stats and /recent read from D1', async () => {
+    const n = calls.length;
+    await send({ text: '/stats' });
+    const s = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /Downloaded:/.test(c.params.text)));
+    assert.match(s.params.text, /Downloaded: 4 \(failed: 1\)/);
+    const n2 = calls.length;
+    await send({ text: '/recent' });
+    const r = await waitFor(async () => callsSince(n2).find((c) => c.method === 'sendMessage' && c.params.parse_mode === 'HTML'));
+    assert.match(r.params.text, /Watch<\/a>/);
+  });
+
+  await check('setup-webhook needs the bot token and registers the secret', async () => {
+    const bad = await fetch(`${base}/setup-webhook`, { method: 'POST', headers: { 'x-setup-key': 'wrong' } });
+    assert.equal(bad.status, 403);
+    const n = calls.length;
+    const ok = await fetch(`${base}/setup-webhook`, { method: 'POST', headers: { 'x-setup-key': TOKEN } });
+    assert.equal(ok.status, 200);
+    const c = callsSince(n).find((x) => x.method === 'setWebhook');
+    assert.equal(c.params.secret_token, secret);
+    assert.equal(c.params.url, 'https://tg-video-dl.example.workers.dev/telegram');
+  });
+} finally {
+  try {
+    process.kill(-dev.pid, 'SIGTERM');
+  } catch {}
+  mock.close();
+  if (hadDevVars) writeFileSync(devVars, oldDevVars);
+  else rmSync(devVars, { force: true });
+  rmSync(persist, { recursive: true, force: true });
+}
+
+for (const r of results) console.log(r.join(' | '));
+const failed = results.filter((r) => r[0] === 'FAIL').length;
+if (failed) {
+  console.log('\n--- wrangler dev log (tail) ---\n' + devLog.split('\n').slice(-60).join('\n'));
+  process.exit(1);
+}
+console.log(`\nall ${results.length} end-to-end checks passed`);
+process.exit(0);

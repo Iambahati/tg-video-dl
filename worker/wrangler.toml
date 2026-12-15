@@ -1,0 +1,49 @@
+# Cloudflare Worker for tg-video-dl. Secrets are NOT stored here; see README "Deploying to Cloudflare".
+name = "tg-video-dl"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+# Order to try extractors in. "cobalt" needs COBALT_API_URL; "ytdlp" needs YTDLP_API_URL (../extractor).
+EXTRACTORS = "cobalt,ytdlp"
+VIDEO_QUALITY = "1080"
+# Largest file to keep in R2. Files over 50 MB are sent as links instead of Telegram uploads.
+MAX_FILESIZE_MB = "500"
+LINK_TTL_DAYS = "7"
+# Optional: channel/group chat IDs whose posts are processed (comma-separated). Users are allowed via the ALLOWED_USER_ID secret.
+ALLOWED_CHAT_IDS = ""
+
+# Secrets (set with `wrangler secret put NAME`, or by the GitHub Actions workflow):
+#   TELEGRAM_BOT_TOKEN   required, from @BotFather
+#   ALLOWED_USER_ID      required, your Telegram user ID (comma-separate several)
+#   COBALT_API_URL       e.g. https://cobalt.example.com/  (your own instance)
+#   COBALT_API_KEY       the UUID from your cobalt keys.json
+#   YTDLP_API_URL        optional fallback, e.g. https://ytdlp.example.com
+#   YTDLP_API_KEY        shared key for the fallback service
+#   WEBHOOK_SECRET / LINK_SECRET   optional; derived from the bot token if unset
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "tg-video-dl"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tg-video-dl"
+# Filled in by `npm run setup` or the deploy workflow (wrangler d1 create tg-video-dl prints it).
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[queues.producers]]
+binding = "JOBS"
+queue = "tg-video-dl-jobs"
+
+[[queues.consumers]]
+queue = "tg-video-dl-jobs"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 2

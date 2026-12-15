@@ -1,0 +1,2 @@
+# Rebuild the image every few weeks: platforms change and yt-dlp ships fixes often.
+yt-dlp>=2025.1.1

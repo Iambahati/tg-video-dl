@@ -6,3 +6,10 @@ __pycache__/
 .venv/
 *.log
 data/
+
+# Cloudflare worker
+worker/node_modules/
+worker/.dev.vars
+worker/.wrangler/
+extractor/keys.json
+extractor/cookies.*

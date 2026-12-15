@@ -1,0 +1,94 @@
+name: Deploy Cloudflare Worker
+
+on:
+  push:
+    branches: [master]
+    paths: ["worker/**", ".github/workflows/deploy-worker.yml"]
+  pull_request:
+    paths: ["worker/**", ".github/workflows/deploy-worker.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: worker
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - name: End-to-end test (local wrangler dev, mocked Telegram and cobalt)
+        run: node test/e2e/run.mjs
+        env:
+          WRANGLER_SEND_METRICS: "false"
+
+  deploy:
+    needs: test
+    # Only deploy from the default branch (push or manual run), never from pull requests.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - run: npm ci
+
+      - name: Create R2 bucket, D1 database and queue if missing; apply migrations
+        run: npm run setup
+
+      - name: Deploy
+        id: deploy
+        run: |
+          npx wrangler deploy | tee deploy.log
+          url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' deploy.log | head -1)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Worker secrets
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID }}
+          COBALT_API_URL: ${{ secrets.COBALT_API_URL }}
+          COBALT_API_KEY: ${{ secrets.COBALT_API_KEY }}
+          YTDLP_API_URL: ${{ secrets.YTDLP_API_URL }}
+          YTDLP_API_KEY: ${{ secrets.YTDLP_API_KEY }}
+        run: |
+          node -e '
+            const names = ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID","COBALT_API_URL","COBALT_API_KEY","YTDLP_API_URL","YTDLP_API_KEY"];
+            const out = {};
+            for (const n of names) if (process.env[n]) out[n] = process.env[n];
+            for (const n of ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID"]) if (!out[n]) { console.error(`Missing GitHub secret ${n}`); process.exit(1); }
+            require("fs").writeFileSync("secrets.json", JSON.stringify(out));
+          '
+          npx wrangler secret bulk secrets.json
+          rm -f secrets.json
+
+      - name: Point the Telegram webhook at the Worker
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          WORKER_URL: ${{ vars.WORKER_URL || steps.deploy.outputs.url }}
+        run: |
+          test -n "$WORKER_URL" || { echo "Could not find the Worker URL; set a WORKER_URL repository variable."; exit 1; }
+          # The secret upload above starts a new version; give it a moment to go live.
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS -X POST -H "X-Setup-Key: $TELEGRAM_BOT_TOKEN" "$WORKER_URL/setup-webhook"; then echo; exit 0; fi
+            sleep 5
+          done
+          exit 1

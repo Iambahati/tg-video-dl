@@ -1,0 +1,240 @@
+// Cloudflare Worker entry point.
+//   POST /telegram        Telegram webhook (checked with the secret-token header)
+//   GET  /f/<key>?sig=…   stream or download a saved file from R2 (signed, expiring)
+//   POST /setup-webhook   points Telegram at this Worker (needs the bot token as X-Setup-Key)
+//   queue consumer        does the actual downloads, so the webhook answers instantly
+
+import { isAuthorized, limits, linkSecret, webhookSecret } from './config.js';
+import { getStats, listRecent } from './db.js';
+import { processJob } from './job.js';
+import { signedUrl, verifySigned } from './links.js';
+import { PLATFORM_LABELS, extractLinks } from './platforms.js';
+import { fmtBytes } from './storage.js';
+import { tg } from './telegram.js';
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    try {
+      if (url.pathname === '/telegram' && request.method === 'POST') return await webhook(request, env, ctx);
+      if (url.pathname.startsWith('/f/') && (request.method === 'GET' || request.method === 'HEAD'))
+        return await serveFile(request, env);
+      if (url.pathname === '/setup-webhook' && request.method === 'POST') return await setupWebhook(request, env);
+      if (url.pathname === '/') return new Response('tg-video-dl worker is running\n');
+      return new Response('Not found\n', { status: 404 });
+    } catch (err) {
+      console.error('fetch error', err?.stack || err);
+      return new Response('Internal error\n', { status: 500 });
+    }
+  },
+
+  async queue(batch, env) {
+    for (const msg of batch.messages) {
+      try {
+        await processJob(msg.body, env);
+        msg.ack();
+      } catch (err) {
+        // processJob reports its own errors to the chat; this is for crashes (e.g. D1 down).
+        console.error('queue job crashed', err?.stack || err);
+        msg.retry();
+      }
+    }
+  },
+};
+
+// ---- webhook ----------------------------------------------------------------
+
+async function webhook(request, env, ctx) {
+  const expected = await webhookSecret(env);
+  if (request.headers.get('x-telegram-bot-api-secret-token') !== expected) {
+    return new Response('Forbidden\n', { status: 403 });
+  }
+  let update;
+  try {
+    update = await request.json();
+  } catch {
+    return new Response('Bad request\n', { status: 400 });
+  }
+  const msg = update.message || update.channel_post;
+  // Always answer 200, otherwise Telegram keeps re-sending the same update.
+  if (msg) {
+    try {
+      await handleMessage(msg, env, ctx, publicBase(request, env));
+    } catch (err) {
+      console.error('handleMessage failed', err?.stack || err);
+    }
+  }
+  return new Response('ok');
+}
+
+function publicBase(request, env) {
+  return env.PUBLIC_BASE_URL || new URL(request.url).origin;
+}
+
+async function handleMessage(msg, env, ctx, baseUrl) {
+  const bot = tg(env);
+  const chatId = msg.chat.id;
+  const text = msg.text || msg.caption || '';
+  const command = text.match(/^\/([a-z_]+)(?:@\w+)?(?:\s|$)/i)?.[1]?.toLowerCase();
+
+  if (!isAuthorized(env, msg)) {
+    if (command === 'start' || command === 'id') {
+      await bot.sendMessage(
+        chatId,
+        `This bot is private.\nYour user ID: ${msg.from?.id ?? 'n/a'}\nThis chat's ID: ${chatId}\n\n` +
+          'If this is your bot, add your user ID to ALLOWED_USER_ID (or this chat ID to ALLOWED_CHAT_IDS for a channel).'
+      );
+    }
+    return;
+  }
+
+  if (command === 'start' || command === 'help') return bot.sendMessage(chatId, helpText());
+  if (command === 'id') return bot.sendMessage(chatId, `Your user ID: ${msg.from?.id ?? 'n/a'}\nThis chat's ID: ${chatId}`);
+  if (command === 'stats') return bot.sendMessage(chatId, await statsText(env, msg));
+  if (command === 'recent') return sendRecent(env, msg, baseUrl);
+
+  const links = extractLinks(msg);
+  if (!links.length) {
+    if (msg.chat.type === 'private') await bot.sendMessage(chatId, `Send me a link to a post.\n\n${supportedLine()}`);
+    return;
+  }
+
+  const { maxLinksPerMessage } = limits(env);
+  for (const link of links.slice(0, maxLinksPerMessage)) {
+    const status = await bot.sendMessage(chatId, `⏳ Queued: ${link.label}`, {
+      reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
+    });
+    const job = {
+      chatId,
+      userId: msg.from?.id ?? null,
+      replyTo: msg.message_id,
+      statusId: status?.message_id ?? null,
+      link,
+      sourceUrl: link.url,
+      baseUrl,
+    };
+    if (env.JOBS) await env.JOBS.send(job);
+    else ctx.waitUntil(processJob(job, env)); // no queue bound: run in the background (fine for short clips)
+  }
+  if (links.length > maxLinksPerMessage) {
+    await bot.sendMessage(chatId, `I took the first ${maxLinksPerMessage} links; send the rest in another message.`);
+  }
+}
+
+function supportedLine() {
+  return `Supported: ${Object.values(PLATFORM_LABELS).join(', ')}`;
+}
+
+function helpText() {
+  return (
+    "Paste a link and I'll save the video to R2 and send it back here.\n\n" +
+    `${supportedLine()}\n\n` +
+    'Files up to 50 MB arrive as Telegram videos. Bigger ones come as Watch / Download links to your R2 copy.\n\n' +
+    'Commands:\n/stats - your download stats\n/recent - last 10 downloads, with fresh links\n/id - show your user and chat IDs'
+  );
+}
+
+async function statsText(env, msg) {
+  const s = await getStats(env.DB, msg.from?.id ?? null, msg.chat.id);
+  const lines = [`Downloaded: ${s.total_success} (failed: ${s.total_failed})`, `Total size: ${fmtBytes(s.total_bytes)}`];
+  const entries = Object.entries(s.by_platform);
+  if (entries.length) {
+    lines.push('', 'By platform:');
+    for (const [p, c] of entries) lines.push(`  ${p || 'unknown'}: ${c}`);
+  }
+  return lines.join('\n');
+}
+
+const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+async function sendRecent(env, msg, baseUrl) {
+  const bot = tg(env);
+  const rows = await listRecent(env.DB, msg.from?.id ?? null, msg.chat.id, 10);
+  if (!rows.length) return bot.sendMessage(msg.chat.id, 'No downloads yet.');
+  const { linkTtlSeconds } = limits(env);
+  const parts = [];
+  for (const r of rows) {
+    const title = r.title || r.source_url;
+    let line = `[${esc(r.platform)}] ${esc(title)}\n${esc(r.source_url)}`;
+    if (r.r2_key) {
+      const w = await signedUrl(baseUrl, r.r2_key, linkSecret(env), { ttlSeconds: linkTtlSeconds });
+      const d = await signedUrl(baseUrl, r.r2_key, linkSecret(env), { ttlSeconds: linkTtlSeconds, download: true });
+      line += `\n<a href="${esc(w)}">Watch</a> · <a href="${esc(d)}">Download</a> · ${fmtBytes(r.filesize_bytes || 0)}`;
+    }
+    parts.push(line);
+  }
+  return bot.sendMessage(msg.chat.id, parts.join('\n\n'), { parse_mode: 'HTML' });
+}
+
+// ---- signed file links --------------------------------------------------------
+
+async function serveFile(request, env) {
+  const url = new URL(request.url);
+  const key = await verifySigned(url, linkSecret(env));
+  if (!key) return new Response('This link is invalid or has expired. Send /recent to the bot for a fresh one.\n', { status: 403 });
+
+  const isHead = request.method === 'HEAD';
+  const hasRange = request.headers.has('range');
+  const obj = isHead
+    ? await env.BUCKET.head(key)
+    : await env.BUCKET.get(key, { range: hasRange ? request.headers : undefined, onlyIf: request.headers });
+  if (!obj) return new Response('Not found\n', { status: 404 });
+
+  const headers = new Headers();
+  obj.writeHttpMetadata(headers);
+  headers.set('etag', obj.httpEtag);
+  headers.set('accept-ranges', 'bytes');
+  headers.set('cache-control', 'private, max-age=3600');
+  const name = key.split('/').pop();
+  headers.set('content-disposition', `${url.searchParams.get('dl') ? 'attachment' : 'inline'}; filename="${name}"`);
+
+  if (isHead) {
+    headers.set('content-length', String(obj.size));
+    return new Response(null, { headers });
+  }
+  if (!('body' in obj) || !obj.body) return new Response(null, { status: 304, headers }); // onlyIf not met
+
+  if (hasRange && obj.range) {
+    let { offset, length, suffix } = obj.range;
+    if (suffix !== undefined) {
+      offset = obj.size - suffix;
+      length = suffix;
+    }
+    offset ??= 0;
+    length ??= obj.size - offset;
+    headers.set('content-range', `bytes ${offset}-${offset + length - 1}/${obj.size}`);
+    headers.set('content-length', String(length));
+    return new Response(obj.body, { status: 206, headers });
+  }
+  headers.set('content-length', String(obj.size));
+  return new Response(obj.body, { headers });
+}
+
+// ---- one-time webhook setup ------------------------------------------------------
+
+async function setupWebhook(request, env) {
+  const given = request.headers.get('x-setup-key') || '';
+  const token = env.TELEGRAM_BOT_TOKEN || '';
+  if (!token || given.length !== token.length || !timingSafeEqual(given, token)) {
+    return new Response('Forbidden\n', { status: 403 });
+  }
+  const base = publicBase(request, env);
+  const result = await tg(env).setWebhook(`${base}/telegram`, await webhookSecret(env));
+  await tg(env)
+    .call('setMyCommands', {
+      commands: [
+        { command: 'recent', description: 'Last 10 downloads with fresh links' },
+        { command: 'stats', description: 'Download stats' },
+        { command: 'id', description: 'Show your user and chat IDs' },
+        { command: 'help', description: 'How to use the bot' },
+      ],
+    })
+    .catch(() => null);
+  return Response.json({ ok: true, webhook: `${base}/telegram`, result });
+}
+
+function timingSafeEqual(a, b) {
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
