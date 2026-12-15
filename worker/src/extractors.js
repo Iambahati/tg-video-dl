@@ -142,9 +142,11 @@ async function viaContainer(link, env) {
 async function viaYtdlp(link, env) {
   const headers = { 'Content-Type': 'application/json' };
   if (env.YTDLP_API_KEY) headers.Authorization = `Bearer ${env.YTDLP_API_KEY}`;
+  const base = env.YTDLP_API_URL.endsWith('/') ? env.YTDLP_API_URL : `${env.YTDLP_API_URL}/`;
+  await wakeYtdlp(base);
   let res;
   try {
-    res = await fetch(new URL('/download', env.YTDLP_API_URL).toString(), {
+    res = await fetch(new URL('download', base).toString(), {
       method: 'POST',
       headers,
       body: JSON.stringify({ url: link.url, maxHeight: Number(env.VIDEO_QUALITY) || 1080 }),
@@ -155,7 +157,29 @@ async function viaYtdlp(link, env) {
   return ytdlpResult(res, 'the yt-dlp service');
 }
 
+// Free hosts (Render, Koyeb) put an idle service to sleep and take up to a minute to wake it,
+// showing a placeholder page meanwhile. Ask /health until the real service answers.
+async function wakeYtdlp(base, waitMs = 90000) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      const r = await fetch(new URL('health', base).toString(), { headers: { Accept: 'application/json' } });
+      const json = (r.headers.get('content-type') || '').includes('json');
+      await r.body?.cancel();
+      if (r.ok && json) return;
+    } catch {}
+    if (Date.now() >= deadline) {
+      throw new UserFacingError("The yt-dlp service isn't answering. Check that it's running.", { retryable: true });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+  }
+}
+
 async function ytdlpResult(res, who) {
+  if (res.ok && (res.headers.get('content-type') || '').startsWith('text/html')) {
+    await res.body?.cancel();
+    throw new UserFacingError(`${who[0].toUpperCase()}${who.slice(1)} is still starting up. Try again in a minute.`, { retryable: true });
+  }
   if (!res.ok) {
     let detail = '';
     try {

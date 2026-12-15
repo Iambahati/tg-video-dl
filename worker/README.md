@@ -1,11 +1,11 @@
 # tg-video-dl on Cloudflare (Worker + R2)
 
-The same bot as the Python version in the repo root, rebuilt to run entirely on Cloudflare,
-with no server of your own. Paste a Twitter/X, Instagram, TikTok or YouTube link in your chat
-with the bot (or in a channel it's in), and it:
+The same bot as the Python version in the repo root, rebuilt around Cloudflare. Paste a
+Twitter/X, Instagram, TikTok or YouTube link in your chat with the bot (or in a channel it's
+in), and it:
 
-1. downloads the video with **yt-dlp running on Cloudflare Containers** (the image in
-   [`../extractor`](../extractor), your `downloader.py` approach behind a small HTTP API),
+1. downloads the video with **yt-dlp** (the small HTTP service in [`../extractor`](../extractor),
+   your `downloader.py` approach behind an API),
 2. saves it to your **R2** bucket (`media/<platform>/<YYYY-MM>/<post id>.mp4`),
 3. logs it in **D1** (same `videos` table as `db.py`, plus `r2_key`),
 4. sends it back to Telegram: files up to 50 MB arrive as a normal video; bigger ones come as
@@ -15,53 +15,49 @@ with the bot (or in a channel it's in), and it:
 Sending the same link again re-sends your saved copy instantly instead of downloading it again.
 
 ```
-Telegram ──webhook──▶ Worker ──queue──▶ Worker (consumer) ──▶ YtdlpContainer (Durable Object)
-                         ▲                     │                   └─▶ container: yt-dlp + ffmpeg
-                         │                     ├──▶ R2  (the files, streamed straight from the container)
+Telegram ──webhook──▶ Worker ──queue──▶ Worker (consumer) ──▶ yt-dlp service (your machine,
+                         ▲                     │                 a free host, or Cloudflare Containers)
+                         │                     ├──▶ R2  (the files, streamed straight from yt-dlp)
    Watch/Download ◀──────┘ /f/<key>?sig=…      ├──▶ D1  (metadata, /stats, /recent)
                                                └──▶ Telegram sendVideo / link
 ```
 
-## How yt-dlp runs on Cloudflare
+## Where yt-dlp runs
 
-A Worker only runs JavaScript, so yt-dlp (Python) and ffmpeg run in a **Cloudflare Container**
-next to it:
+A Worker only runs JavaScript, so yt-dlp (Python) and ffmpeg run as a separate service. The
+Worker, R2, D1 and Queues all fit Cloudflare's **free plan**; only the yt-dlp part needs a
+choice:
 
-- `wrangler deploy` builds [`../extractor/Dockerfile`](../extractor/Dockerfile) (Python,
-  yt-dlp, ffmpeg, and Deno, which yt-dlp needs for YouTube) and pushes it to Cloudflare.
-- The queue consumer asks the `YtdlpContainer` Durable Object
-  ([`src/container.js`](src/container.js)) for a download. It starts the container if it's
-  asleep (a few seconds), waits until it answers, and forwards the request.
-- yt-dlp downloads into the container's temporary disk, and the file streams back through the
-  Worker into R2. The container deletes its copy right away and goes to sleep after 10 idle
-  minutes.
-- The container is only reachable through the Worker, and it checks a key derived from your
-  bot token as well.
+| Option | Cost | Good | Not so good |
+|---|---|---|---|
+| **A. Your own computer or Raspberry Pi** (default) | free | Instagram and TikTok block home internet less often than data centres | The machine has to stay on |
+| **B. Render's free plan** | free | Nothing to keep running at home | Sleeps after 15 idle minutes, about a minute to wake; data-centre IP |
+| **C. Cloudflare Containers** | Workers Paid, $5/month | Everything on Cloudflare, starts on demand | Costs money; data-centre IP |
 
-**Fallbacks.** `EXTRACTORS = "container,cobalt,ytdlp"` tries the container first. If you also
-set `COBALT_API_URL`/`COBALT_API_KEY` (your own [cobalt](https://github.com/imputnet/cobalt)
-instance) or `YTDLP_API_URL`/`YTDLP_API_KEY` (this same image on another machine, see
-`../extractor/docker-compose.yml`), they're tried when the container can't get a post.
+A and B use the same settings: `EXTRACTORS = "ytdlp,cobalt"` (the default in `wrangler.toml`)
+with the `YTDLP_API_URL` and `YTDLP_API_KEY` secrets pointing at your yt-dlp service. C is a
+switch, see "Option C" below. You can mix them: put the free service in `YTDLP_API_URL` as a
+fallback for the container, for example.
 
-**Logins and blocks.** Instagram, TikTok and YouTube sometimes refuse downloads from cloud
-data centres, Cloudflare's included, or ask for a login. If that happens, export cookies for
-that site from your browser in Netscape `cookies.txt` format (e.g. with the "Get cookies.txt
-LOCALLY" extension) and save the text as the `YTDLP_COOKIES` secret (it must stay under
-16 KB, so export one site only). Use a spare account, since the cookies log yt-dlp in as you.
-The other option is the home fallback: run `../extractor/docker-compose.yml` on a computer at
-home behind a Cloudflare Tunnel and set `YTDLP_API_URL`.
+**Logins.** Instagram, TikTok and YouTube sometimes ask for a login. Export cookies for that
+site from your browser in Netscape `cookies.txt` format (e.g. with the "Get cookies.txt
+LOCALLY" extension) and give them to yt-dlp: next to `docker-compose.yml` for A (see the
+comments there), as a Render secret file named `cookies.txt` for B (then add the environment variable
+`COOKIES_FILE` = `/etc/secrets/cookies.txt`), or as the `YTDLP_COOKIES` secret for C (under 16 KB,
+so export one site only). Use a spare account, since the cookies log yt-dlp in as you.
 
 ## What it costs
 
-Containers need the **Workers Paid plan ($5/month)**. That plan includes, each month,
-25 GiB-hours of memory, 375 vCPU-minutes and 1 TB of egress for containers. The default
-`basic` instance (1 GiB, 1/4 vCPU) running for 10 minutes per batch of links uses about
-0.17 GiB-hours and 2.5 vCPU-minutes, so 150 sessions a month or so stay inside what's
-included. Set `CONTAINER_INSTANCE = "lite"` (256 MiB) to stretch that further, if your videos
-are small. The paid plan also removes the 10 ms CPU limit on the Worker.
+**Free setup (A or B): nothing.** R2 keeps 10 GB free with no download fees, and D1 and
+Queues (about 3 operations per link) stay well inside the free daily limits for personal use.
+On the free plan the Worker gets 10 ms of CPU per request; the downloads stream straight
+from yt-dlp into R2 without passing through the Worker's code, so that's enough.
 
-R2 (10 GB stored free, no download fees), D1 and Queues (about 3 operations per link) fit
-inside what's included for personal use.
+**Option C:** the Workers Paid plan ($5/month) includes 25 GiB-hours of memory, 375
+vCPU-minutes and 1 TB of egress for containers each month. The default `basic` instance (1 GiB,
+1/4 vCPU) running for 10 minutes per batch of links uses about 0.17 GiB-hours and 2.5
+vCPU-minutes, so 150 sessions a month or so stay inside what's included. `CONTAINER_INSTANCE
+= "lite"` (256 MiB) stretches that further if your videos are small.
 
 ## Setup
 
@@ -81,50 +77,76 @@ the Python bot (`bot.py`) when you switch to the Worker. To go back, run
 
 ### 2. Cloudflare account
 
-- Upgrade to **Workers Paid** (Workers & Pages → Plans). Containers need it.
+- The free plan is enough unless you pick option C (then upgrade to **Workers Paid** under
+  Workers & Pages → Plans).
 - Create an API token: My Profile → API Tokens → Create Token → **Edit Cloudflare Workers**
-  template, then add **D1: Edit**, **Queues: Edit** and, if it's listed, **Containers: Edit**.
+  template, then add **D1: Edit**, **Queues: Edit** and, for option C, **Containers: Edit**.
 - Note your **Account ID** (Workers & Pages overview page).
 
-### 3. Optional: an extractor outside Cloudflare
+### 3. Run yt-dlp for free
 
-Skip this unless the container gets blocked for the sites you use (see "Logins and blocks").
+Make a key for the service first and keep it; it becomes the `YTDLP_API_KEY` secret:
+
+```bash
+openssl rand -hex 24
+```
+
+#### Option A: your own computer or Raspberry Pi
+
+Needs Docker. From the repo:
+
+```bash
+cd extractor
+cp .env.example .env        # put the key in YTDLP_API_KEY
+docker compose up -d --build
+curl -s localhost:8080/health   # {"ok": true, "yt_dlp": "..."}
+```
+
+The Worker needs an HTTPS address for it. Pick one:
+
+- **Cloudflare Tunnel** (if you have a domain on Cloudflare): Zero Trust → Networks →
+  Tunnels → create a tunnel (Cloudflared), copy its token into `TUNNEL_TOKEN` in `.env`, and add
+  a public hostname such as `ytdlp.yourdomain.com` pointing at `http://ytdlp:8080`. Then
+  `docker compose --profile tunnel up -d`. `YTDLP_API_URL` is `https://ytdlp.yourdomain.com`.
+  Cloudflare gives up on a request after 100 seconds; if long videos fail with HTTP 524, lower
+  `VIDEO_QUALITY` or use Tailscale instead.
+- **Tailscale Funnel** (no domain needed): install Tailscale on the same machine, sign in,
+  then `tailscale funnel --bg 8080` and approve Funnel when it asks. It prints an address like
+  `https://yourpc.your-tailnet.ts.net`; that's `YTDLP_API_URL`.
+
+Check it from anywhere: `curl -s https://<your address>/health`.
+
+#### Option B: Render's free plan
+
+1. Sign up at render.com (no card needed) and choose **New → Blueprint**, then pick this
+   repository. It reads [`../render.yaml`](../render.yaml) and builds `extractor/` on the free
+   plan, with a random `API_KEY`.
+2. When it's live, copy the service URL (`https://tg-video-dl-ytdlp-….onrender.com`) into
+   `YTDLP_API_URL`, and the `API_KEY` value from the service's Environment page into
+   `YTDLP_API_KEY` (use that instead of the key you made above).
+
+The Worker wakes the service by calling `/health` and waits up to 90 seconds, so the first
+link after a quiet spell takes a minute. Render's free plan has a monthly allowance of
+instance hours and bandwidth; check its current limits on render.com.
+
+#### Optional: cobalt as a second extractor
 
 ```bash
 cd extractor
 cp keys.json.example keys.json
-node -e "console.log(crypto.randomUUID())"   # paste this UUID as the key in keys.json -> COBALT_API_KEY
-echo "YTDLP_API_KEY=$(openssl rand -hex 24)" > .env   # -> YTDLP_API_KEY
-# edit docker-compose.yml: set API_URL to the public HTTPS URL cobalt will have
-docker compose up -d --build
+node -e "console.log(crypto.randomUUID())"   # put this UUID in keys.json -> COBALT_API_KEY
+# set COBALT_PUBLIC_URL in .env to the HTTPS address cobalt will have (ending in /)
+docker compose --profile cobalt up -d
 ```
 
-Expose both over HTTPS. With a Cloudflare Tunnel (free, no open ports):
-
-```bash
-cloudflared tunnel login
-cloudflared tunnel create tgvdl
-cloudflared tunnel route dns tgvdl cobalt.yourdomain.com
-cloudflared tunnel route dns tgvdl ytdlp.yourdomain.com
-# ~/.cloudflared/config.yml ingress: cobalt.yourdomain.com -> http://localhost:9000,
-#                                    ytdlp.yourdomain.com  -> http://localhost:8080
-cloudflared tunnel run tgvdl
-```
-
-Check them:
-
-```bash
-curl -s -X POST https://cobalt.yourdomain.com/ -H "Accept: application/json" -H "Content-Type: application/json" \
-  -H "Authorization: Api-Key <COBALT_API_KEY>" -d '{"url":"https://x.com/<user>/status/<id>"}'
-curl -s https://ytdlp.yourdomain.com/health
-```
+Expose it the same way (e.g. `cobalt.yourdomain.com` → `http://cobalt:9000` in the tunnel)
+and set `COBALT_API_URL` and `COBALT_API_KEY`.
 
 ### 4a. Deploy with GitHub Actions (recommended)
 
 `.github/workflows/deploy-worker.yml` runs the tests and builds the yt-dlp image on every pull
 request. On every push to `master` it creates the R2 bucket, D1 database and queue if they're
-missing, deploys the Worker and its container, uploads the secrets and points the Telegram
-webhook at it.
+missing, deploys the Worker, uploads the secrets and points the Telegram webhook at it.
 
 Repository secrets it reads (Settings → Secrets and variables → Actions):
 
@@ -134,25 +156,28 @@ Repository secrets it reads (Settings → Secrets and variables → Actions):
 | `ALLOWED_USER_ID` | yes | same as the Python bot |
 | `CLOUDFLARE_API_TOKEN` | yes | the token from step 2 |
 | `CLOUDFLARE_ACCOUNT_ID` | yes | from step 2 |
-| `YTDLP_COOKIES` | optional | `cookies.txt` text for sites that need a login |
-| `COBALT_API_URL`, `COBALT_API_KEY` | optional | fallback, step 3 |
-| `YTDLP_API_URL`, `YTDLP_API_KEY` | optional | fallback, step 3 |
+| `YTDLP_API_URL`, `YTDLP_API_KEY` | yes, unless option C | your yt-dlp service, step 3 |
+| `COBALT_API_URL`, `COBALT_API_KEY` | optional | cobalt, step 3 |
+| `YTDLP_COOKIES` | optional, option C | `cookies.txt` text for sites that need a login |
+
+For option C, also add the repository **variable** (Variables tab, not Secrets)
+`USE_CONTAINERS` = `true`.
 
 Then run the workflow (Actions → Deploy Cloudflare Worker → Run workflow) or push to `master`.
 
 ### 4b. Deploy from your computer
-
-Needs Docker running, because `wrangler deploy` builds the container image.
 
 ```bash
 cd worker
 npm install
 npx wrangler login
 npm run setup            # creates R2 bucket, D1 database, queue; applies migrations
-npx wrangler deploy      # prints https://tg-video-dl.<you>.workers.dev
+npx wrangler deploy      # free setup; prints https://tg-video-dl.<you>.workers.dev
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put ALLOWED_USER_ID
-# optional: YTDLP_COOKIES, COBALT_API_URL, COBALT_API_KEY, YTDLP_API_URL, YTDLP_API_KEY
+npx wrangler secret put YTDLP_API_URL
+npx wrangler secret put YTDLP_API_KEY
+# optional: COBALT_API_URL, COBALT_API_KEY
 curl -X POST -H "X-Setup-Key: <TELEGRAM_BOT_TOKEN>" https://tg-video-dl.<you>.workers.dev/setup-webhook
 ```
 
@@ -162,15 +187,30 @@ from your bot token, so the Worker ignores requests that don't come from Telegra
 ### 5. Use it
 
 Send the bot a link. Commands: `/recent` (last 10 with fresh links), `/stats`, `/id`, `/help`.
-Logs: `npx wrangler tail`. The first link after a quiet spell takes a few seconds longer while
-the container starts.
+Logs: `npx wrangler tail`. If you get "The yt-dlp service isn't answering", check that your
+machine (or Render service) is up: `curl https://<your address>/health`.
+
+### Option C: yt-dlp on Cloudflare Containers (Workers Paid)
+
+`wrangler.toml` is the free setup. [`scripts/containers.mjs`](scripts/containers.mjs) writes a
+copy, `wrangler.containers.toml`, that adds a `YtdlpContainer`
+([`src/container.js`](src/container.js)) running the same `../extractor` image on Cloudflare,
+and tries it first (`EXTRACTORS = "container,ytdlp,cobalt"`).
+
+- GitHub Actions: set the repository variable `USE_CONTAINERS` to `true`.
+- From your computer (needs Docker running, since it builds the image):
+  `npm run deploy:containers`.
+
+The queue consumer asks the container for each download. It starts the container if it's
+asleep (a few seconds), and the container goes back to sleep after 10 idle minutes. It's only
+reachable through the Worker and checks a key derived from your bot token as well.
 
 ## Settings (`wrangler.toml` `[vars]`)
 
 | Var | Default | |
 |---|---|---|
-| `EXTRACTORS` | `container,cobalt,ytdlp` | order to try them in |
-| `CONTAINER_INSTANCE` | `basic` | `lite`, `basic`, `standard-1` … |
+| `EXTRACTORS` | `ytdlp,cobalt` | order to try them in (`container` is added for option C) |
+| `CONTAINER_INSTANCE` | `basic` | option C only: `lite`, `basic`, `standard-1` … |
 | `VIDEO_QUALITY` | `1080` | max height |
 | `MAX_FILESIZE_MB` | `500` | biggest file kept in R2 |
 | `LINK_TTL_DAYS` | `7` | how long Watch/Download links work |
@@ -186,8 +226,8 @@ custom domain).
 cd worker
 npm install
 npm test                              # unit tests
-node test/e2e/run.mjs                 # end-to-end: wrangler dev with local R2/D1/Queues, mocked Telegram + cobalt
-node test/e2e/run.mjs --container     # same, plus the container run locally in Docker (yt-dlp stubbed)
+node test/e2e/run.mjs                 # end-to-end: wrangler dev with local R2/D1/Queues, mocked Telegram, yt-dlp service, cobalt
+node test/e2e/run.mjs --container     # option C: the container run locally in Docker (yt-dlp stubbed)
 cp .dev.vars.example .dev.vars && npx wrangler dev
 ```
 

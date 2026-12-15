@@ -4,7 +4,7 @@ A single-user Telegram bot: paste a video link, it downloads via yt-dlp and send
 
 ## Two ways to run it
 
-- **Cloudflare (new, [`worker/`](worker/README.md))**: a Worker receives Telegram updates by webhook, saves every video to an **R2** bucket, logs it in **D1**, and sends it back. Videos over Telegram's 50 MB bot limit come as Watch/Download links served from R2. yt-dlp runs next to it on Cloudflare Containers (the image in [`extractor/`](extractor/server.py)), so there's no server of your own. Needs the Workers Paid plan ($5/month). Deployed by GitHub Actions. See [worker/README.md](worker/README.md).
+- **Cloudflare (new, [`worker/`](worker/README.md))**: a Worker receives Telegram updates by webhook, saves every video to an **R2** bucket, logs it in **D1**, and sends it back. Videos over Telegram's 50 MB bot limit come as Watch/Download links served from R2. yt-dlp runs as a small service (the image in [`extractor/`](extractor/server.py)) on your own computer or Render's free plan, so it all fits Cloudflare's **free plan**. Or run yt-dlp on Cloudflare Containers too, with the Workers Paid plan ($5/month). Deployed by GitHub Actions. See [worker/README.md](worker/README.md).
 - **Python (original, this page)**: `bot.py` with long polling, yt-dlp and SQLite on one machine.
 
 Run one or the other: once the Worker's webhook is set, Telegram stops delivering updates to `bot.py`.

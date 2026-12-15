@@ -14,3 +14,5 @@ worker/.wrangler/
 worker/.wrangler-e2e.toml
 extractor/keys.json
 extractor/cookies.*
+worker/wrangler.containers.toml
+extractor/.env

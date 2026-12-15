@@ -3,9 +3,9 @@ name: Deploy Cloudflare Worker
 on:
   push:
     branches: [master]
-    paths: ["worker/**", ".github/workflows/deploy-worker.yml"]
+    paths: ["worker/**", "extractor/**", ".github/workflows/deploy-worker.yml"]
   pull_request:
-    paths: ["worker/**", ".github/workflows/deploy-worker.yml"]
+    paths: ["worker/**", "extractor/**", ".github/workflows/deploy-worker.yml"]
   workflow_dispatch:
 
 concurrency:
@@ -38,6 +38,13 @@ jobs:
           WRANGLER_SEND_METRICS: "false"
       - name: Build the real yt-dlp image
         run: docker build -t tg-video-dl-extractor ../extractor
+      - name: Check the yt-dlp service starts and answers /health
+        run: |
+          docker run -d --name ytdlp-check -e API_KEY=check -p 8080:8080 tg-video-dl-extractor
+          for i in $(seq 1 30); do curl -fsS localhost:8080/health && break; sleep 1; done
+          curl -fsS localhost:8080/health
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/download)" = 401
+          docker rm -f ytdlp-check
       - name: Check yt-dlp, ffmpeg and deno inside the image
         run: docker run --rm --entrypoint sh tg-video-dl-extractor -c 'python -c "import yt_dlp; print(yt_dlp.version.__version__)" && ffmpeg -version | head -1 && deno --version | head -1'
 
@@ -62,11 +69,18 @@ jobs:
       - name: Create R2 bucket, D1 database and queue if missing; apply migrations
         run: npm run setup
 
-      # Builds ../extractor/Dockerfile and pushes it to Cloudflare's registry (Docker is on the runner).
+      # Free plan by default. With the repository variable USE_CONTAINERS=true (Workers Paid), it
+      # also builds ../extractor/Dockerfile and runs yt-dlp on Cloudflare Containers.
       - name: Deploy
         id: deploy
+        env:
+          USE_CONTAINERS: ${{ vars.USE_CONTAINERS }}
         run: |
-          npx wrangler deploy | tee deploy.log
+          if [ "$USE_CONTAINERS" = "true" ]; then
+            npm run deploy:containers | tee deploy.log
+          else
+            npx wrangler deploy | tee deploy.log
+          fi
           url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' deploy.log | head -1)
           echo "url=$url" >> "$GITHUB_OUTPUT"
 

@@ -1,6 +1,6 @@
-// End-to-end check against `wrangler dev` (local R2, D1 and Queues), with Telegram and
-// cobalt replaced by a local mock. Run from worker/:
-//   node test/e2e/run.mjs              cobalt path, no Docker needed
+// End-to-end check against `wrangler dev` (local R2, D1 and Queues), with Telegram, cobalt and
+// the yt-dlp service replaced by a local mock. Run from worker/:
+//   node test/e2e/run.mjs              free setup (yt-dlp service + cobalt), no Docker needed
 //   node test/e2e/run.mjs --container  also runs the yt-dlp container locally (needs Docker);
 //                                      yt-dlp is stubbed inside it, so no internet is needed
 import { createServer } from 'node:http';
@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
+import { withContainers } from '../../scripts/containers.mjs';
 
 const CONTAINER = process.argv.includes('--container');
 const MOCK_PORT = 9911;
@@ -28,6 +29,7 @@ const media = (size) => {
 };
 const SMALL = media(2 * MB);
 const BIG = media(60 * MB);
+let ytdlpAwake = false;
 
 const mock = createServer(async (req, res) => {
   const chunks = [];
@@ -67,6 +69,31 @@ const mock = createServer(async (req, res) => {
     return json({ status: 'error', error: { code: 'error.api.content.post.private' } });
   }
 
+  // The yt-dlp service from ../extractor, as run on your own machine (YTDLP_API_URL).
+  // It "sleeps" at first, like a free host: one placeholder page before /health answers.
+  if (url.pathname === '/ytdlp/health') {
+    if (!ytdlpAwake) {
+      ytdlpAwake = true;
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end('<html>Waking up...</html>');
+    }
+    return json({ ok: true });
+  }
+  if (url.pathname === '/ytdlp/download') {
+    assert.equal(req.headers.authorization, 'Bearer home-key');
+    const { url: link } = JSON.parse(body.toString());
+    if (link.includes('/video/3')) {
+      res.writeHead(200, {
+        'content-type': 'video/mp4',
+        'content-length': SMALL.length,
+        'x-filename': 'tiktok_3.mp4',
+        'x-title': encodeURIComponent('Home clip 3'),
+      });
+      return res.end(SMALL);
+    }
+    return json({ error: 'busy' }, 503); // not final, so cobalt is tried next
+  }
+
   if (url.pathname === '/media/small') {
     res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': SMALL.length });
     return res.end(SMALL);
@@ -89,15 +116,13 @@ const mock = createServer(async (req, res) => {
 await new Promise((r) => mock.listen(MOCK_PORT, '127.0.0.1', r));
 
 // ---- wrangler dev ------------------------------------------------------------------
-// A copy of wrangler.toml: containers off for the plain run, or the stub image for --container.
+// A copy of wrangler.toml: the free setup as is, or with containers (stub image) for --container.
 const configPath = '.wrangler-e2e.toml';
 let config = readFileSync('wrangler.toml', 'utf8');
 if (CONTAINER) {
-  config = config.replace(
-    /dockerfile = "[^"]*"/,
-    'dockerfile = "test/e2e/container/Dockerfile"\nbuild_context = "../extractor"'
-  );
+  config = withContainers(config, { dockerfile: 'test/e2e/container/Dockerfile', buildContext: '../extractor' });
 } else {
+  assert.ok(!/\[\[containers\]\]/.test(config), 'wrangler.toml must deploy on the free plan (no containers)');
   config += '\n[dev]\nenable_containers = false\n';
 }
 writeFileSync(configPath, config);
@@ -113,8 +138,10 @@ writeFileSync(
     `TELEGRAM_API_BASE=http://127.0.0.1:${MOCK_PORT}`,
     `COBALT_API_URL=http://127.0.0.1:${MOCK_PORT}/cobalt/`,
     'COBALT_API_KEY=test-key',
+    `YTDLP_API_URL=http://127.0.0.1:${MOCK_PORT}/ytdlp/`,
+    'YTDLP_API_KEY=home-key',
     'PUBLIC_BASE_URL=https://tg-video-dl.example.workers.dev',
-    `EXTRACTORS=${CONTAINER ? 'container,cobalt' : 'cobalt'}`,
+    `EXTRACTORS=${CONTAINER ? 'container,cobalt' : 'ytdlp,cobalt'}`,
     'CONTAINER_INSTANCE=lite',
   ].join('\n')
 );
@@ -210,8 +237,17 @@ try {
     await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /private/.test(c.params.text)));
   });
 
-  // The cobalt path (the container mode sends these links to the container instead).
+  // The free setup: the yt-dlp service on your machine, then cobalt
+  // (the container mode sends these links to the container instead).
   if (!CONTAINER) {
+    await check('free setup: wakes the yt-dlp service, downloads, file lands in R2 and is sent', async () => {
+      const n = calls.length;
+      await send({ text: 'https://www.tiktok.com/@u/video/3' });
+      const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'), 60000);
+      assert.ok(v.params.bytes > 2 * MB, 'upload body should contain the 2 MB file from the yt-dlp service');
+      assert.ok(ytdlpAwake, 'woke the service with /health first');
+    });
+
     await check('small tweet video: saved to R2, uploaded with sendVideo, buttons attached', async () => {
       const n = calls.length;
       const r = await send({ text: 'save this https://x.com/someone/status/1?s=20' });
@@ -278,7 +314,7 @@ try {
       const n = calls.length;
       await send({ text: '/stats' });
       const s = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /Downloaded:/.test(c.params.text)));
-      assert.match(s.params.text, /Downloaded: 4 \(failed: 1\)/);
+      assert.match(s.params.text, /Downloaded: 5 \(failed: 1\)/);
       const n2 = calls.length;
       await send({ text: '/recent' });
       const r = await waitFor(async () => callsSince(n2).find((c) => c.method === 'sendMessage' && c.params.parse_mode === 'HTML'));

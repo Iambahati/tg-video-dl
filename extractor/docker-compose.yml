@@ -1,31 +1,44 @@
-# Optional: the same extractors on your own machine, as fallbacks for the Cloudflare
-# container (e.g. when a site blocks Cloudflare's IPs). Run with: docker compose up -d
-# Then expose them over HTTPS (e.g. a Cloudflare Tunnel) and put the URLs in the Worker secrets.
+# The yt-dlp service on your own computer (or a Raspberry Pi), for the free Cloudflare setup.
+#   cp .env.example .env                              # then fill in YTDLP_API_KEY (and TUNNEL_TOKEN)
+#   docker compose up -d --build                      # yt-dlp on http://localhost:8080
+#   docker compose --profile tunnel up -d --build     # plus a Cloudflare Tunnel (needs TUNNEL_TOKEN)
+#   docker compose --profile cobalt up -d             # plus cobalt, optional (needs keys.json)
+# See worker/README.md, "Run yt-dlp for free".
 services:
-  cobalt:
-    image: ghcr.io/imputnet/cobalt:11
-    restart: unless-stopped
-    ports:
-      - "9000:9000"
-    environment:
-      # The public HTTPS URL cobalt is reachable at (must end with /).
-      API_URL: "https://cobalt.example.com/"
-      API_KEY_URL: "file:///keys.json"
-      API_AUTH_REQUIRED: 1
-    volumes:
-      - ./keys.json:/keys.json:ro
-      # Optional, for posts that need a logged-in session:
-      # - ./cookies.json:/cookies.json:ro
-    # environment: COOKIE_PATH: "/cookies.json"
-
   ytdlp:
     build: .
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       API_KEY: "${YTDLP_API_KEY:?set YTDLP_API_KEY in .env}"
-      MAX_FILESIZE_MB: "500"
+      MAX_FILESIZE_MB: "${MAX_FILESIZE_MB:-500}"
+      # For posts that need a login, uncomment both lines and put cookies.txt next to this file:
       # COOKIES_FILE: /cookies.txt
     # volumes:
     #   - ./cookies.txt:/cookies.txt:ro
+
+  # Cloudflare Tunnel: gives the service an HTTPS address on your domain with no open ports.
+  # In the tunnel's settings, point your hostname (e.g. ytdlp.yourdomain.com) at http://ytdlp:8080
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN:-missing-set-TUNNEL_TOKEN-in-.env}
+    depends_on:
+      - ytdlp
+
+  # Optional second extractor. In the tunnel, point e.g. cobalt.yourdomain.com at http://cobalt:9000
+  cobalt:
+    image: ghcr.io/imputnet/cobalt:11
+    profiles: ["cobalt"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9000:9000"
+    environment:
+      # The public HTTPS URL cobalt is reachable at (must end with /).
+      API_URL: "${COBALT_PUBLIC_URL:-https://cobalt.example.com/}"
+      API_KEY_URL: "file:///keys.json"
+      API_AUTH_REQUIRED: 1
+    volumes:
+      - ./keys.json:/keys.json:ro
