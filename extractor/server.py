@@ -6,8 +6,8 @@ POST /download  {"url": "...", "maxHeight": 1080}
    X-Width / X-Height / X-Upload-Date headers (URL-encoded). Errors are JSON {"error": "..."}.
 
 Same yt-dlp approach as ../downloader.py, but streamed back over HTTP instead of uploaded
-to Telegram. Runs anywhere Docker runs: a VPS, your own machine behind a Cloudflare Tunnel,
-or Cloudflare Containers.
+to Telegram. The Worker runs this image on Cloudflare Containers (see worker/src/container.js);
+it also runs anywhere else Docker runs.
 """
 
 import hmac
@@ -26,6 +26,12 @@ PORT = int(os.environ.get("PORT", "8080"))
 MAX_FILESIZE_MB = int(os.environ.get("MAX_FILESIZE_MB", "500"))
 MAX_BYTES = MAX_FILESIZE_MB * 1024 * 1024
 COOKIES_FILE = os.environ.get("COOKIES_FILE")  # optional Netscape cookies.txt, helps with Instagram
+
+# On Cloudflare Containers the cookies arrive as text in an env var (YTDLP_COOKIES secret).
+if os.environ.get("COOKIES_TXT") and not COOKIES_FILE:
+    COOKIES_FILE = os.path.join(tempfile.gettempdir(), "cookies.txt")
+    with open(COOKIES_FILE, "w") as f:
+        f.write(os.environ["COOKIES_TXT"])
 
 ALLOWED_DOMAINS = {
     "twitter.com", "x.com", "mobile.twitter.com", "video.twimg.com",

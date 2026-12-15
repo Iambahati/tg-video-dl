@@ -32,6 +32,14 @@ jobs:
         run: node test/e2e/run.mjs
         env:
           WRANGLER_SEND_METRICS: "false"
+      - name: End-to-end test with the yt-dlp container (yt-dlp stubbed inside it)
+        run: node test/e2e/run.mjs --container
+        env:
+          WRANGLER_SEND_METRICS: "false"
+      - name: Build the real yt-dlp image
+        run: docker build -t tg-video-dl-extractor ../extractor
+      - name: Check yt-dlp, ffmpeg and deno inside the image
+        run: docker run --rm --entrypoint sh tg-video-dl-extractor -c 'python -c "import yt_dlp; print(yt_dlp.version.__version__)" && ffmpeg -version | head -1 && deno --version | head -1'
 
   deploy:
     needs: test
@@ -54,6 +62,7 @@ jobs:
       - name: Create R2 bucket, D1 database and queue if missing; apply migrations
         run: npm run setup
 
+      # Builds ../extractor/Dockerfile and pushes it to Cloudflare's registry (Docker is on the runner).
       - name: Deploy
         id: deploy
         run: |
@@ -65,13 +74,14 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID }}
+          YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
           COBALT_API_URL: ${{ secrets.COBALT_API_URL }}
           COBALT_API_KEY: ${{ secrets.COBALT_API_KEY }}
           YTDLP_API_URL: ${{ secrets.YTDLP_API_URL }}
           YTDLP_API_KEY: ${{ secrets.YTDLP_API_KEY }}
         run: |
           node -e '
-            const names = ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID","COBALT_API_URL","COBALT_API_KEY","YTDLP_API_URL","YTDLP_API_KEY"];
+            const names = ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID","YTDLP_COOKIES","COBALT_API_URL","COBALT_API_KEY","YTDLP_API_URL","YTDLP_API_KEY"];
             const out = {};
             for (const n of names) if (process.env[n]) out[n] = process.env[n];
             for (const n of ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID"]) if (!out[n]) { console.error(`Missing GitHub secret ${n}`); process.exit(1); }

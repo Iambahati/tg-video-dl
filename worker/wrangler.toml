@@ -9,8 +9,11 @@ workers_dev = true
 enabled = true
 
 [vars]
-# Order to try extractors in. "cobalt" needs COBALT_API_URL; "ytdlp" needs YTDLP_API_URL (../extractor).
-EXTRACTORS = "cobalt,ytdlp"
+# Order to try extractors in. "container" is yt-dlp on Cloudflare Containers (below).
+# "cobalt" needs COBALT_API_URL; "ytdlp" needs YTDLP_API_URL (the same image hosted elsewhere).
+EXTRACTORS = "container,cobalt,ytdlp"
+# Container size: lite (256 MiB), basic (1 GiB, default), standard-1 (4 GiB) ...
+CONTAINER_INSTANCE = "basic"
 VIDEO_QUALITY = "1080"
 # Largest file to keep in R2. Files over 50 MB are sent as links instead of Telegram uploads.
 MAX_FILESIZE_MB = "500"
@@ -21,11 +24,29 @@ ALLOWED_CHAT_IDS = ""
 # Secrets (set with `wrangler secret put NAME`, or by the GitHub Actions workflow):
 #   TELEGRAM_BOT_TOKEN   required, from @BotFather
 #   ALLOWED_USER_ID      required, your Telegram user ID (comma-separate several)
-#   COBALT_API_URL       e.g. https://cobalt.example.com/  (your own instance)
+#   YTDLP_COOKIES        optional: Netscape cookies.txt text, for posts that need a login (under 16 KB)
+#   COBALT_API_URL       optional fallback, e.g. https://cobalt.example.com/  (your own instance)
 #   COBALT_API_KEY       the UUID from your cobalt keys.json
-#   YTDLP_API_URL        optional fallback, e.g. https://ytdlp.example.com
-#   YTDLP_API_KEY        shared key for the fallback service
+#   YTDLP_API_URL        optional: the yt-dlp image hosted outside Cloudflare
+#   YTDLP_API_KEY        shared key for that service
 #   WEBHOOK_SECRET / LINK_SECRET   optional; derived from the bot token if unset
+
+# yt-dlp on Cloudflare Containers (needs the Workers Paid plan). `wrangler deploy` builds
+# ../extractor/Dockerfile with Docker and pushes it to Cloudflare's registry.
+[[containers]]
+class_name = "YtdlpContainer"
+scheduling_policy = "durable_object"
+
+[containers.images.base]
+dockerfile = "../extractor/Dockerfile"
+
+[[durable_objects.bindings]]
+name = "YTDLP_CONTAINER"
+class_name = "YtdlpContainer"
+
+[exports.YtdlpContainer]
+type = "durable-object"
+storage = "sqlite"
 
 [[r2_buckets]]
 binding = "BUCKET"

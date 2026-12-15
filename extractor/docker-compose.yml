@@ -1,4 +1,5 @@
-# Extractors for the Cloudflare Worker. Run with: docker compose up -d
+# Optional: the same extractors on your own machine, as fallbacks for the Cloudflare
+# container (e.g. when a site blocks Cloudflare's IPs). Run with: docker compose up -d
 # Then expose them over HTTPS (e.g. a Cloudflare Tunnel) and put the URLs in the Worker secrets.
 services:
   cobalt:

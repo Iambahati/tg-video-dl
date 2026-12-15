@@ -1,6 +1,10 @@
-// Turns a post URL into downloadable media. Workers can't run yt-dlp, so this calls an
-// extractor service you host: cobalt (recommended) and/or the small yt-dlp service in
-// ./ytdlp-service. EXTRACTORS sets the order they are tried in, e.g. "cobalt,ytdlp".
+// Turns a post URL into downloadable media. A Worker can't run yt-dlp itself, so this calls:
+//   container  the yt-dlp service (../extractor) on Cloudflare Containers, bound as YTDLP_CONTAINER
+//   cobalt     a cobalt instance you host (COBALT_API_URL)
+//   ytdlp      the same yt-dlp service hosted elsewhere (YTDLP_API_URL)
+// EXTRACTORS sets the order they are tried in, e.g. "container,cobalt".
+
+import { containerKey } from './container.js';
 
 export class UserFacingError extends Error {
   constructor(message, { retryable = false } = {}) {
@@ -56,17 +60,18 @@ export async function resolveMedia(link, env) {
       if (err instanceof UserFacingError && !err.retryable && err.final) break;
     }
   }
-  if (!lastErr) throw new UserFacingError('No extractor is configured. Set COBALT_API_URL or YTDLP_API_URL.');
+  if (!lastErr) throw new UserFacingError('No extractor is configured. Deploy with the yt-dlp container, or set COBALT_API_URL or YTDLP_API_URL.');
   throw lastErr;
 }
 
 function isConfigured(name, env) {
+  if (name === 'container') return !!env.YTDLP_CONTAINER;
   if (name === 'cobalt') return !!env.COBALT_API_URL;
   if (name === 'ytdlp') return !!env.YTDLP_API_URL;
   return false;
 }
 
-const EXTRACTORS = { cobalt: viaCobalt, ytdlp: viaYtdlp };
+const EXTRACTORS = { container: viaContainer, cobalt: viaCobalt, ytdlp: viaYtdlp };
 
 async function viaCobalt(link, env) {
   const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
@@ -116,6 +121,24 @@ async function viaCobalt(link, env) {
   }
 }
 
+async function viaContainer(link, env) {
+  // One instance is plenty for personal use; it handles several downloads at once.
+  const stub = env.YTDLP_CONTAINER.getByName('instance-0');
+  const apiKey = await containerKey(env);
+  let res;
+  try {
+    res = await stub.fetch('http://container/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ url: link.url, maxHeight: Number(env.VIDEO_QUALITY) || 1080 }),
+    });
+  } catch (e) {
+    console.error('container call failed', e?.message || e);
+    throw new UserFacingError("Couldn't reach the yt-dlp container. Try again in a minute.", { retryable: true });
+  }
+  return ytdlpResult(res, 'the yt-dlp container');
+}
+
 async function viaYtdlp(link, env) {
   const headers = { 'Content-Type': 'application/json' };
   if (env.YTDLP_API_KEY) headers.Authorization = `Bearer ${env.YTDLP_API_KEY}`;
@@ -129,15 +152,21 @@ async function viaYtdlp(link, env) {
   } catch {
     throw new UserFacingError("Couldn't reach the yt-dlp service.", { retryable: true });
   }
+  return ytdlpResult(res, 'the yt-dlp service');
+}
+
+async function ytdlpResult(res, who) {
   if (!res.ok) {
     let detail = '';
     try {
       detail = (await res.json()).error || '';
     } catch {}
-    throw new UserFacingError(
-      `The yt-dlp service couldn't get that post${detail ? `: ${detail}` : ` (HTTP ${res.status})`}.`,
+    const err = new UserFacingError(
+      `${who[0].toUpperCase()}${who.slice(1)} couldn't get that post${detail ? `: ${detail}` : ` (HTTP ${res.status})`}.`,
       { retryable: res.status >= 500 }
     );
+    err.final = /private|unavailable|removed|not exist/i.test(detail);
+    throw err;
   }
   const h = (name) => {
     const v = res.headers.get(name);

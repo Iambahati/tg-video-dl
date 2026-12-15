@@ -3,6 +3,7 @@
 //   GET  /f/<key>?sig=…   stream or download a saved file from R2 (signed, expiring)
 //   POST /setup-webhook   points Telegram at this Worker (needs the bot token as X-Setup-Key)
 //   queue consumer        does the actual downloads, so the webhook answers instantly
+//   YtdlpContainer        Durable Object that runs yt-dlp on Cloudflare Containers
 
 import { isAuthorized, limits, linkSecret, webhookSecret } from './config.js';
 import { getStats, listRecent } from './db.js';
@@ -11,6 +12,8 @@ import { signedUrl, verifySigned } from './links.js';
 import { PLATFORM_LABELS, extractLinks } from './platforms.js';
 import { fmtBytes } from './storage.js';
 import { tg } from './telegram.js';
+
+export { YtdlpContainer } from './container.js';
 
 export default {
   async fetch(request, env, ctx) {

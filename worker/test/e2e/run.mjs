@@ -1,5 +1,8 @@
 // End-to-end check against `wrangler dev` (local R2, D1 and Queues), with Telegram and
-// cobalt replaced by a local mock. Run: node test/e2e/run.mjs   (from worker/)
+// cobalt replaced by a local mock. Run from worker/:
+//   node test/e2e/run.mjs              cobalt path, no Docker needed
+//   node test/e2e/run.mjs --container  also runs the yt-dlp container locally (needs Docker);
+//                                      yt-dlp is stubbed inside it, so no internet is needed
 import { createServer } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
@@ -8,6 +11,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 
+const CONTAINER = process.argv.includes('--container');
 const MOCK_PORT = 9911;
 const WORKER_PORT = 8799;
 const TOKEN = '123:TEST';
@@ -85,6 +89,18 @@ const mock = createServer(async (req, res) => {
 await new Promise((r) => mock.listen(MOCK_PORT, '127.0.0.1', r));
 
 // ---- wrangler dev ------------------------------------------------------------------
+// A copy of wrangler.toml: containers off for the plain run, or the stub image for --container.
+const configPath = '.wrangler-e2e.toml';
+let config = readFileSync('wrangler.toml', 'utf8');
+if (CONTAINER) {
+  config = config.replace(
+    /dockerfile = "[^"]*"/,
+    'dockerfile = "test/e2e/container/Dockerfile"\nbuild_context = "../extractor"'
+  );
+} else {
+  config += '\n[dev]\nenable_containers = false\n';
+}
+writeFileSync(configPath, config);
 const persist = mkdtempSync(join(tmpdir(), 'tgvdl-'));
 const devVars = '.dev.vars';
 const hadDevVars = existsSync(devVars);
@@ -98,13 +114,15 @@ writeFileSync(
     `COBALT_API_URL=http://127.0.0.1:${MOCK_PORT}/cobalt/`,
     'COBALT_API_KEY=test-key',
     'PUBLIC_BASE_URL=https://tg-video-dl.example.workers.dev',
+    `EXTRACTORS=${CONTAINER ? 'container,cobalt' : 'cobalt'}`,
+    'CONTAINER_INSTANCE=lite',
   ].join('\n')
 );
-execFileSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'tg-video-dl', '--local', '--persist-to', persist], {
+execFileSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'tg-video-dl', '--local', '--persist-to', persist, '-c', configPath], {
   stdio: 'ignore',
   env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' },
 });
-const dev = spawn('npx', ['wrangler', 'dev', '--port', String(WORKER_PORT), '--persist-to', persist, '--ip', '127.0.0.1'], {
+const dev = spawn('npx', ['wrangler', 'dev', '-c', configPath, '--port', String(WORKER_PORT), '--persist-to', persist, '--ip', '127.0.0.1'], {
   env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' },
   stdio: ['ignore', 'pipe', 'pipe'],
   detached: true, // own process group, so the whole wrangler/workerd tree can be stopped
@@ -145,7 +163,30 @@ const check = async (name, fn) => {
 };
 
 try {
-  await waitFor(async () => (await fetch(base + '/')).ok, 60000);
+  await waitFor(async () => (await fetch(base + '/')).ok, CONTAINER ? 300000 : 60000);
+
+  if (CONTAINER) {
+    await check('container: yt-dlp runs in the container, file lands in R2 and is sent', async () => {
+      const n = calls.length;
+      await send({ text: 'https://x.com/someone/status/777' });
+      const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'), 180000);
+      assert.ok(v.params.bytes > 3 * MB, 'upload body should contain the 3 MB file from the container');
+      const dl = calls.slice(n).find((c) => c.method === 'sendVideo');
+      assert.ok(dl, 'sent as a video');
+      const s = await (async () => {
+        const n2 = calls.length;
+        await send({ text: '/recent' });
+        return waitFor(async () => callsSince(n2).find((c) => c.method === 'sendMessage' && c.params.parse_mode === 'HTML'));
+      })();
+      assert.match(s.params.text, /Stub clip from https:\/\/x\.com\/someone\/status\/777/, 'title from yt-dlp saved in D1');
+    });
+    await check('container: a private post reports the yt-dlp error', async () => {
+      const n = calls.length;
+      await send({ text: 'https://www.tiktok.com/@private/video/888' });
+      const e = await waitFor(async () => callsSince(n).find((c) => c.method === 'editMessageText' && c.params.text.startsWith('❌')), 120000);
+      assert.match(e.params.text, /private/i);
+    });
+  }
 
   await check('rejects a webhook without the secret', async () => {
     const r = await send({ text: '/start' }, { 'x-telegram-bot-api-secret-token': 'nope' });
@@ -169,78 +210,81 @@ try {
     await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /private/.test(c.params.text)));
   });
 
-  await check('small tweet video: saved to R2, uploaded with sendVideo, buttons attached', async () => {
-    const n = calls.length;
-    const r = await send({ text: 'save this https://x.com/someone/status/1?s=20' });
-    assert.equal(r.status, 200);
-    const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'));
-    assert.equal(v.params.multipart, true);
-    assert.ok(v.params.bytes > 2 * MB, 'upload body should contain the 2 MB file');
-    assert.equal(v.params.uploadField[0], 'video');
-    assert.ok(callsSince(n).some((c) => c.method === 'deleteMessage'), 'status message cleaned up');
-  });
+  // The cobalt path (the container mode sends these links to the container instead).
+  if (!CONTAINER) {
+    await check('small tweet video: saved to R2, uploaded with sendVideo, buttons attached', async () => {
+      const n = calls.length;
+      const r = await send({ text: 'save this https://x.com/someone/status/1?s=20' });
+      assert.equal(r.status, 200);
+      const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'));
+      assert.equal(v.params.multipart, true);
+      assert.ok(v.params.bytes > 2 * MB, 'upload body should contain the 2 MB file');
+      assert.equal(v.params.uploadField[0], 'video');
+      assert.ok(callsSince(n).some((c) => c.method === 'deleteMessage'), 'status message cleaned up');
+    });
 
-  let watchUrl;
-  await check('same link again: re-sent from cache by file_id, no new download', async () => {
-    const n = calls.length;
-    await send({ text: 'https://twitter.com/someone/status/1' });
-    const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'));
-    assert.equal(v.params.video, 'FILE_' + v.params.video.split('_')[1]);
-    assert.ok(!v.params.multipart);
-    watchUrl = v.params.reply_markup.inline_keyboard[0][0].url;
-  });
+    let watchUrl;
+    await check('same link again: re-sent from cache by file_id, no new download', async () => {
+      const n = calls.length;
+      await send({ text: 'https://twitter.com/someone/status/1' });
+      const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'));
+      assert.equal(v.params.video, 'FILE_' + v.params.video.split('_')[1]);
+      assert.ok(!v.params.multipart);
+      watchUrl = v.params.reply_markup.inline_keyboard[0][0].url;
+    });
 
-  await check('signed link streams the file with Range support; bad signature is refused', async () => {
-    const local = new URL(watchUrl);
-    const u = `${base}${local.pathname}${local.search}`;
-    const full = await fetch(u);
-    assert.equal(full.status, 200);
-    const buf = Buffer.from(await full.arrayBuffer());
-    assert.equal(buf.length, SMALL.length);
-    assert.ok(buf.equals(SMALL));
-    const part = await fetch(u, { headers: { range: 'bytes=100-199' } });
-    assert.equal(part.status, 206);
-    assert.equal(part.headers.get('content-range'), `bytes 100-199/${SMALL.length}`);
-    assert.ok(Buffer.from(await part.arrayBuffer()).equals(SMALL.subarray(100, 200)));
-    const bad = await fetch(u.replace(/sig=[^&]+/, 'sig=xxx'));
-    assert.equal(bad.status, 403);
-  });
+    await check('signed link streams the file with Range support; bad signature is refused', async () => {
+      const local = new URL(watchUrl);
+      const u = `${base}${local.pathname}${local.search}`;
+      const full = await fetch(u);
+      assert.equal(full.status, 200);
+      const buf = Buffer.from(await full.arrayBuffer());
+      assert.equal(buf.length, SMALL.length);
+      assert.ok(buf.equals(SMALL));
+      const part = await fetch(u, { headers: { range: 'bytes=100-199' } });
+      assert.equal(part.status, 206);
+      assert.equal(part.headers.get('content-range'), `bytes 100-199/${SMALL.length}`);
+      assert.ok(Buffer.from(await part.arrayBuffer()).equals(SMALL.subarray(100, 200)));
+      const bad = await fetch(u.replace(/sig=[^&]+/, 'sig=xxx'));
+      assert.equal(bad.status, 403);
+    });
 
-  await check('60 MB TikTok: stored in R2, sent as a link (over the 50 MB bot limit)', async () => {
-    const n = calls.length;
-    await send({ text: 'https://www.tiktok.com/@u/video/2' });
-    const m = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /over Telegram/.test(c.params.text || '')), 60000);
-    const dl = m.params.reply_markup.inline_keyboard[0][1].url;
-    const local = new URL(dl);
-    const head = await fetch(`${base}${local.pathname}${local.search}`, { method: 'HEAD' });
-    assert.equal(Number(head.headers.get('content-length')), BIG.length);
-    assert.match(head.headers.get('content-disposition'), /^attachment/);
-    assert.ok(!callsSince(n).some((c) => c.method === 'sendVideo'));
-  });
+    await check('60 MB TikTok: stored in R2, sent as a link (over the 50 MB bot limit)', async () => {
+      const n = calls.length;
+      await send({ text: 'https://www.tiktok.com/@u/video/2' });
+      const m = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /over Telegram/.test(c.params.text || '')), 60000);
+      const dl = m.params.reply_markup.inline_keyboard[0][1].url;
+      const local = new URL(dl);
+      const head = await fetch(`${base}${local.pathname}${local.search}`, { method: 'HEAD' });
+      assert.equal(Number(head.headers.get('content-length')), BIG.length);
+      assert.match(head.headers.get('content-disposition'), /^attachment/);
+      assert.ok(!callsSince(n).some((c) => c.method === 'sendVideo'));
+    });
 
-  await check('Instagram carousel: photo + video both saved and sent', async () => {
-    const n = calls.length;
-    await send({ text: 'https://www.instagram.com/p/PICK/' });
-    await waitFor(async () => callsSince(n).some((c) => c.method === 'sendPhoto') && callsSince(n).some((c) => c.method === 'sendVideo'));
-  });
+    await check('Instagram carousel: photo + video both saved and sent', async () => {
+      const n = calls.length;
+      await send({ text: 'https://www.instagram.com/p/PICK/' });
+      await waitFor(async () => callsSince(n).some((c) => c.method === 'sendPhoto') && callsSince(n).some((c) => c.method === 'sendVideo'));
+    });
 
-  await check('private post: clear error in the status message', async () => {
-    const n = calls.length;
-    await send({ text: 'https://www.instagram.com/reel/PRIVATE1/' });
-    const e = await waitFor(async () => callsSince(n).find((c) => c.method === 'editMessageText' && c.params.text.startsWith('❌')));
-    assert.match(e.params.text, /private/);
-  });
+    await check('private post: clear error in the status message', async () => {
+      const n = calls.length;
+      await send({ text: 'https://www.instagram.com/reel/PRIVATE1/' });
+      const e = await waitFor(async () => callsSince(n).find((c) => c.method === 'editMessageText' && c.params.text.startsWith('❌')));
+      assert.match(e.params.text, /private/);
+    });
 
-  await check('/stats and /recent read from D1', async () => {
-    const n = calls.length;
-    await send({ text: '/stats' });
-    const s = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /Downloaded:/.test(c.params.text)));
-    assert.match(s.params.text, /Downloaded: 4 \(failed: 1\)/);
-    const n2 = calls.length;
-    await send({ text: '/recent' });
-    const r = await waitFor(async () => callsSince(n2).find((c) => c.method === 'sendMessage' && c.params.parse_mode === 'HTML'));
-    assert.match(r.params.text, /Watch<\/a>/);
-  });
+    await check('/stats and /recent read from D1', async () => {
+      const n = calls.length;
+      await send({ text: '/stats' });
+      const s = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /Downloaded:/.test(c.params.text)));
+      assert.match(s.params.text, /Downloaded: 4 \(failed: 1\)/);
+      const n2 = calls.length;
+      await send({ text: '/recent' });
+      const r = await waitFor(async () => callsSince(n2).find((c) => c.method === 'sendMessage' && c.params.parse_mode === 'HTML'));
+      assert.match(r.params.text, /Watch<\/a>/);
+    });
+  }
 
   await check('setup-webhook needs the bot token and registers the secret', async () => {
     const bad = await fetch(`${base}/setup-webhook`, { method: 'POST', headers: { 'x-setup-key': 'wrong' } });
@@ -257,6 +301,17 @@ try {
     process.kill(-dev.pid, 'SIGTERM');
   } catch {}
   mock.close();
+  rmSync(configPath, { force: true });
+  if (CONTAINER) {
+    // wrangler leaves its local container proxies behind when stopped this way.
+    await sleep(2000);
+    try {
+      const ids = execFileSync('docker', ['ps', '-aq', '--filter', 'name=tg-video-dl-YtdlpContainer'], { encoding: 'utf8' })
+        .split('\n')
+        .filter(Boolean);
+      if (ids.length) execFileSync('docker', ['rm', '-f', ...ids], { stdio: 'ignore' });
+    } catch {}
+  }
   if (hadDevVars) writeFileSync(devVars, oldDevVars);
   else rmSync(devVars, { force: true });
   rmSync(persist, { recursive: true, force: true });
