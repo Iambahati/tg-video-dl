@@ -35,8 +35,10 @@ choice:
 | **C. Cloudflare Containers** | Workers Paid, $5/month | Everything on Cloudflare, starts on demand | Costs money; data-centre IP |
 | **D. Several machines on Tailscale** | free | Random pick among the ones online, failover, alerts when one drops | Each machine needs Tailscale and the service |
 
-A, B and D use the same service (`../extractor`). A and B use the same settings: `EXTRACTORS = "ytdlp,cobalt"` (the default in `wrangler.toml`)
-with the `YTDLP_API_URL` and `YTDLP_API_KEY` secrets pointing at your yt-dlp service. C is a
+The bot tries your own cobalt instance first (`EXTRACTORS = "cobalt,ytdlp"`, the default in
+`wrangler.toml`), then yt-dlp. See "Cobalt first" below for setting it up and locking it down.
+
+A, B and D use the same yt-dlp service (`../extractor`). A and B use the same settings, the `YTDLP_API_URL` and `YTDLP_API_KEY` secrets pointing at your yt-dlp service. C is a
 switch, see "Option C" below. You can mix them: put the free service in `YTDLP_API_URL` as a
 fallback for the container, for example.
 
@@ -165,6 +167,12 @@ what the machine has: yt-dlp and ffmpeg versions, a JavaScript runtime, free dis
 anything missing. A machine that's missing ffmpeg or has under 1 GB free (`MIN_FREE_MB`) gets
 no downloads.
 
+Your Tailscale machines are only used with the **ffmpeg switch** on: set the repository
+variable `FFMPEG` to `on` (or `FFMPEG = "on"` in `wrangler.toml`). Then, when cobalt can't get
+a post, the Worker reads which machines are online and picks one. With the switch on but no
+Tailscale key set, it skips them and a failed download tells you why; the 5-minute check and
+its alerts stay quiet. With the switch off, `/nodes` says so.
+
 Then put it on Tailscale and switch on Funnel:
 
 ```bash
@@ -189,7 +197,12 @@ Alerts go to `ALERT_CHAT_ID`, else the first `ALLOWED_CHAT_IDS` entry, else to y
 counts as down after two failed checks in a row, so a short blip doesn't alert. Funnel is
 in beta and has bandwidth limits; a machine with a slow upload makes long videos slow.
 
-#### Optional: cobalt as a second extractor
+#### Cobalt first, locked down
+
+[cobalt](https://github.com/imputnet/cobalt) is tried before yt-dlp. It's a Node server that
+uses ffmpeg, so it can't run inside a Worker; run it at home next to yt-dlp, on a free Docker
+host, or on Cloudflare Containers (Workers Paid). Only the bot calls it, so an API key is all
+the protection it needs ([cobalt's guide](https://github.com/imputnet/cobalt/blob/main/docs/protect-an-instance.md)):
 
 ```bash
 cd extractor
@@ -199,8 +212,12 @@ node -e "console.log(crypto.randomUUID())"   # put this UUID in keys.json -> COB
 docker compose --profile cobalt up -d
 ```
 
-Expose it the same way (e.g. `cobalt.yourdomain.com` → `http://cobalt:9000` in the tunnel)
-and set `COBALT_API_URL` and `COBALT_API_KEY`.
+`docker-compose.yml` already sets `API_AUTH_REQUIRED=1`, so cobalt refuses every request
+without a key from `keys.json`. Each key can also limit `allowedServices` (e.g.
+`["twitter","instagram","tiktok","youtube"]`) and its requests per minute (`limit`). Turnstile is only
+needed if you open cobalt's web page to other people. Expose cobalt the same way as yt-dlp
+(e.g. `cobalt.yourdomain.com` → `http://cobalt:9000` in the tunnel) and set the
+`COBALT_API_URL` and `COBALT_API_KEY` secrets.
 
 ### 4a. Deploy with GitHub Actions (recommended)
 
@@ -256,7 +273,7 @@ machine (or Render service) is up: `curl https://<your address>/health`.
 `wrangler.toml` is the free setup. [`scripts/containers.mjs`](scripts/containers.mjs) writes a
 copy, `wrangler.containers.toml`, that adds a `YtdlpContainer`
 ([`src/container.ts`](src/container.ts)) running the same `../extractor` image on Cloudflare,
-and tries it first (`EXTRACTORS = "container,ytdlp,cobalt"`).
+and tries it first (`EXTRACTORS = "cobalt,container,ytdlp"`, so your cobalt instance still goes first if you set one).
 
 - GitHub Actions: set the repository variable `USE_CONTAINERS` to `true`.
 - From your computer (needs Docker running, since it builds the image):
@@ -270,7 +287,8 @@ reachable through the Worker and checks a key derived from your bot token as wel
 
 | Var | Default | |
 |---|---|---|
-| `EXTRACTORS` | `ytdlp,cobalt` | order to try them in (`container` is added for option C) |
+| `EXTRACTORS` | `cobalt,ytdlp` | order to try them in (`container` is added for option C) |
+| `FFMPEG` | `off` | `on` lets the bot use your Tailscale machines when cobalt can't (repository variable `FFMPEG` overrides it) |
 | `CONTAINER_INSTANCE` | `basic` | option C only: `lite`, `basic`, `standard-1` … |
 | `VIDEO_QUALITY` | `1080` | max height |
 | `MAX_FILESIZE_MB` | `500` | biggest file kept in R2 |

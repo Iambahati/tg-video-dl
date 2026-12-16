@@ -5,7 +5,7 @@
 // Fixed addresses in YTDLP_API_URL (like a free Render service) are left alone, so they can
 // sleep when idle; a link that finds one asleep waits on the queue while it wakes.
 
-import { checkNode, describe, listNodes, staticNodes, tailscaleNodes, type NodeCheck, type YtdlpNode } from './nodes.ts';
+import { checkNode, describe, ffmpegOn, listNodes, staticNodes, tailscaleEnabled, tailscaleNodes, tailscaleSkipNote, type NodeCheck, type YtdlpNode } from './nodes.ts';
 import { tg } from './telegram.ts';
 import type { Env, NodeRow } from './types.ts';
 
@@ -29,6 +29,8 @@ export interface MonitorResult {
 }
 
 export async function monitorNodes(env: Env): Promise<MonitorResult> {
+  // With the ffmpeg switch off, or no Tailscale key, there's nothing to watch: stay quiet.
+  if (!tailscaleEnabled(env)) return { checks: [], alerts: [] };
   const nowIso = new Date().toISOString();
   const alerts: string[] = [];
   const known = new Map(
@@ -43,7 +45,7 @@ export async function monitorNodes(env: Env): Promise<MonitorResult> {
   } catch (e) {
     apiProblem = e instanceof Error ? e.message : String(e);
   }
-  if (env.TAILSCALE_API_KEY || env.TAILSCALE_OAUTH_CLIENT_ID) {
+  {
     const api: YtdlpNode = { name: TAILSCALE_API, url: env.TAILSCALE_API_BASE || 'https://api.tailscale.com', source: 'static', online: true };
     const msg = await record(env, known.get(TAILSCALE_API), api, apiProblem ? { node: api, ok: false, reason: apiProblem } : { node: api, ok: true, health: { ok: true } }, nowIso, {
       down: (r) => `⚠️ Can't read your Tailscale machine list: ${r}`,
@@ -136,15 +138,19 @@ async function record(
 /** Text for the /nodes command: a live check of every machine. */
 export async function nodesText(env: Env): Promise<string> {
   let nodes: YtdlpNode[];
-  let problem = '';
+  let problem = ffmpegOn(env)
+    ? tailscaleSkipNote(env)
+      ? `⚠️ ${tailscaleSkipNote(env)}\n`
+      : ''
+    : 'ffmpeg is off (FFMPEG), so your Tailscale machines aren\'t used.\n';
   try {
     nodes = await listNodes(env);
   } catch (e) {
-    problem = `⚠️ ${e instanceof Error ? e.message : e}\n`;
+    problem += `⚠️ ${e instanceof Error ? e.message : e}\n`;
     nodes = staticNodes(env);
   }
   if (!nodes.length) {
-    return `${problem}No yt-dlp machines are set up. Add YTDLP_API_URL or the Tailscale secrets (see the README).`;
+    return `${problem}No yt-dlp machines are in use. Add YTDLP_API_URL, or turn on FFMPEG with the Tailscale secrets (see the README).`.trim();
   }
   const checks = await Promise.all(nodes.map((n) => checkNode(n, env)));
   const up = checks.filter((c) => c.ok).length;

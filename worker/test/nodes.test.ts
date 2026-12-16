@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { describe, staticNodes, tailscaleNodes } from '../src/nodes.ts';
+import { describe, poolConfigured, staticNodes, tailscaleNodes, tailscaleSkipNote } from '../src/nodes.ts';
 import type { Env } from '../src/types.ts';
 
 const env = (extra: Partial<Env>) => ({ TELEGRAM_BOT_TOKEN: 't', ...extra }) as Env;
@@ -21,7 +21,7 @@ test('tailscale machines are picked by tag, or by hostname when TAILSCALE_HOSTS 
     throw new Error(`unexpected ${url}`);
   }) as typeof fetch;
   try {
-    const byTag = await tailscaleNodes(env({ TAILSCALE_API_KEY: 'k' }));
+    const byTag = await tailscaleNodes(env({ FFMPEG: 'on', TAILSCALE_API_KEY: 'k' }));
     assert.deepEqual(
       byTag.map((n) => [n.name, n.url, n.online]),
       [
@@ -29,7 +29,7 @@ test('tailscale machines are picked by tag, or by hostname when TAILSCALE_HOSTS 
         ['phone', 'https://phone.tail1.ts.net', false],
       ]
     );
-    const byHost = await tailscaleNodes(env({ TAILSCALE_API_KEY: 'k', TAILSCALE_HOSTS: 'tv' }));
+    const byHost = await tailscaleNodes(env({ FFMPEG: 'on', TAILSCALE_API_KEY: 'k', TAILSCALE_HOSTS: 'tv' }));
     assert.deepEqual(byHost.map((n) => [n.name, n.online]), [['TV', true]]);
   } finally {
     globalThis.fetch = realFetch;
@@ -48,4 +48,29 @@ test('describe shows what a machine has, or why it is not ready', () => {
     '✅ laptop: yt-dlp 2026.12.01, ffmpeg, 2.0 GB free ⚠️ no JavaScript runtime'
   );
   assert.equal(describe({ node, ok: false, reason: 'missing ffmpeg' }), '❌ laptop: missing ffmpeg');
+});
+
+test('the ffmpeg switch decides whether Tailscale machines are used', async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls++;
+    return Response.json({ devices: [] });
+  }) as typeof fetch;
+  try {
+    assert.deepEqual(await tailscaleNodes(env({ TAILSCALE_API_KEY: 'k' })), []);
+    assert.deepEqual(await tailscaleNodes(env({ FFMPEG: 'off', TAILSCALE_API_KEY: 'k' })), []);
+    assert.equal(calls, 0, 'switch off: Tailscale is never asked');
+    assert.equal(poolConfigured(env({ TAILSCALE_API_KEY: 'k' })), false);
+    assert.equal(poolConfigured(env({ FFMPEG: 'on', TAILSCALE_API_KEY: 'k' })), true);
+    assert.equal(poolConfigured(env({ FFMPEG: 'on' })), false, 'switch on, no key: skipped');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('with ffmpeg on but no Tailscale key, there is a note saying the machines were skipped', () => {
+  assert.match(tailscaleSkipNote(env({ FFMPEG: 'on' })) || '', /no Tailscale key is set/);
+  assert.equal(tailscaleSkipNote(env({ FFMPEG: 'on', TAILSCALE_OAUTH_CLIENT_ID: 'i', TAILSCALE_OAUTH_CLIENT_SECRET: 's' })), null);
+  assert.equal(tailscaleSkipNote(env({})), null, 'switch off: nothing to say');
 });

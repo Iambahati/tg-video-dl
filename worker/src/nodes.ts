@@ -53,8 +53,28 @@ export function tailscaleConfigured(env: Env): boolean {
   return !!(env.TAILSCALE_API_KEY || (env.TAILSCALE_OAUTH_CLIENT_ID && env.TAILSCALE_OAUTH_CLIENT_SECRET));
 }
 
+/**
+ * The ffmpeg switch (FFMPEG = "on"). Cobalt does the downloads; when it can't, this lets the bot
+ * fall back to your Tailscale machines, which run yt-dlp with ffmpeg. Off by default.
+ */
+export function ffmpegOn(env: Env): boolean {
+  return ['1', 'on', 'true', 'yes'].includes((env.FFMPEG || '').trim().toLowerCase());
+}
+
+/** Tailscale machines are used only with the switch on and a Tailscale key set. */
+export function tailscaleEnabled(env: Env): boolean {
+  return ffmpegOn(env) && tailscaleConfigured(env);
+}
+
+/** Why your Tailscale machines aren't being used, or null when they are. */
+export function tailscaleSkipNote(env: Env): string | null {
+  if (!ffmpegOn(env)) return null;
+  if (tailscaleConfigured(env)) return null;
+  return 'ffmpeg is on, but no Tailscale key is set (TAILSCALE_OAUTH_CLIENT_ID and TAILSCALE_OAUTH_CLIENT_SECRET, or TAILSCALE_API_KEY), so your machines were skipped.';
+}
+
 export function poolConfigured(env: Env): boolean {
-  return !!env.YTDLP_API_URL || tailscaleConfigured(env);
+  return !!env.YTDLP_API_URL || tailscaleEnabled(env);
 }
 
 const apiBase = (env: Env) => env.TAILSCALE_API_BASE || 'https://api.tailscale.com';
@@ -78,7 +98,7 @@ async function tailscaleToken(env: Env): Promise<string> {
 
 /** Machines on your tailnet that should run downloads. Throws if the Tailscale API can't be read. */
 export async function tailscaleNodes(env: Env): Promise<YtdlpNode[]> {
-  if (!tailscaleConfigured(env)) return [];
+  if (!tailscaleEnabled(env)) return [];
   const token = await tailscaleToken(env);
   const res = await fetch(`${apiBase(env)}/api/v2/tailnet/-/devices`, { headers: { Authorization: `Bearer ${token}` } });
   if (!res.ok) throw new Error(`Tailscale device list failed (HTTP ${res.status}).`);

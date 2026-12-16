@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-export function withContainers(toml, { dockerfile = '../extractor/Dockerfile', buildContext, extractors = 'container,ytdlp,cobalt' } = {}) {
+export function withContainers(toml, { dockerfile = '../extractor/Dockerfile', buildContext, extractors = 'cobalt,container,ytdlp' } = {}) {
   if (/\[\[containers\]\]/.test(toml)) return toml;
   const out = toml.replace(/^EXTRACTORS\s*=\s*"[^"]*"/m, `EXTRACTORS = "${extractors}"`);
   return (

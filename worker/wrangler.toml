@@ -9,10 +9,14 @@ workers_dev = true
 enabled = true
 
 [vars]
-# Order to try extractors in. "ytdlp" is the yt-dlp service in ../extractor on a machine you
-# run (YTDLP_API_URL); "cobalt" is your own cobalt instance (COBALT_API_URL); "container" is
-# yt-dlp on Cloudflare Containers (added by `npm run deploy:containers`, Workers Paid only).
-EXTRACTORS = "ytdlp,cobalt"
+# Order to try extractors in. "cobalt" is your own cobalt instance (COBALT_API_URL), tried first;
+# "ytdlp" is the yt-dlp service in ../extractor on your machines (Tailscale and/or YTDLP_API_URL);
+# "container" is yt-dlp on Cloudflare Containers (added by `npm run deploy:containers`, Workers Paid only).
+EXTRACTORS = "cobalt,ytdlp"
+# The ffmpeg switch. "on" lets the bot fall back to your Tailscale machines (yt-dlp with ffmpeg)
+# when cobalt can't get a post. It needs a Tailscale key; without one the machines are skipped
+# and a failed download says so. The repository variable FFMPEG overrides this when deploying.
+FFMPEG = "off"
 # Container size, used only with containers: lite (256 MiB), basic (1 GiB), standard-1 (4 GiB) ...
 CONTAINER_INSTANCE = "basic"
 VIDEO_QUALITY = "1080"
@@ -27,7 +31,7 @@ WAKE_RETRIES = "3"
 WAKE_RETRY_SECONDS = "30"
 # Where machine alerts go (a channel or chat ID). Empty: the first ALLOWED_CHAT_IDS entry, else you.
 ALERT_CHAT_ID = ""
-# yt-dlp machines on Tailscale (needs the TAILSCALE_OAUTH_* secrets): every machine with this
+# yt-dlp machines on Tailscale (needs FFMPEG = "on" and the TAILSCALE_OAUTH_* secrets): every machine with this
 # tag, or only the hostnames in TAILSCALE_HOSTS (comma-separated) if you set it.
 TAILSCALE_TAG = "tag:ytdlp"
 TAILSCALE_HOSTS = ""

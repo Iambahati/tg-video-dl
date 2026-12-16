@@ -92,11 +92,16 @@ jobs:
         id: deploy
         env:
           USE_CONTAINERS: ${{ vars.USE_CONTAINERS }}
+          # The ffmpeg switch: set the repository variable FFMPEG to "on" to let the bot use
+          # your Tailscale machines when cobalt can't get a post. Unset: wrangler.toml decides.
+          FFMPEG: ${{ vars.FFMPEG }}
         run: |
+          extra=""
+          if [ -n "$FFMPEG" ]; then extra="--var FFMPEG:$FFMPEG"; fi
           if [ "$USE_CONTAINERS" = "true" ]; then
-            npm run deploy:containers | tee deploy.log
+            npm run deploy:containers -- $extra | tee deploy.log
           else
-            npx wrangler deploy | tee deploy.log
+            npx wrangler deploy $extra | tee deploy.log
           fi
           url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' deploy.log | head -1)
           echo "url=$url" >> "$GITHUB_OUTPUT"

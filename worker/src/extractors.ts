@@ -2,10 +2,11 @@
 //   container  the yt-dlp service (../extractor) on Cloudflare Containers, bound as YTDLP_CONTAINER
 //   cobalt     a cobalt instance you host (COBALT_API_URL)
 //   ytdlp      the same yt-dlp service on your machines: Tailscale computers and/or YTDLP_API_URL (nodes.ts)
-// EXTRACTORS sets the order they are tried in, e.g. "container,cobalt".
+// EXTRACTORS sets the order they are tried in, e.g. "cobalt,ytdlp". Tailscale machines are only
+// used with the ffmpeg switch on (FFMPEG = "on") and a Tailscale key set.
 
 import { containerKey } from './container.ts';
-import { checkNode, listNodes, nodeUrl, poolConfigured, shuffle, staticNodes, type YtdlpNode } from './nodes.ts';
+import { checkNode, listNodes, nodeUrl, poolConfigured, shuffle, staticNodes, tailscaleSkipNote, type YtdlpNode } from './nodes.ts';
 import type { Env, Link, MediaItem, MediaKind } from './types.ts';
 
 export class UserFacingError extends Error {
@@ -62,7 +63,7 @@ export async function resolveMedia(link: Link, env: Env, opts: ResolveOptions = 
     const name = new URL(link.url).pathname.split('/').pop();
     return { items: [{ url: link.url, filename: name, type: guessType(name) || 'video' }], via: 'direct' };
   }
-  const order = (env.EXTRACTORS || 'cobalt')
+  const order = (env.EXTRACTORS || 'cobalt,ytdlp')
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
@@ -85,7 +86,15 @@ export async function resolveMedia(link: Link, env: Env, opts: ResolveOptions = 
   }
   // Nothing else worked, but the yt-dlp machine will be awake soon: wait for it.
   if (waking) throw waking;
-  if (!lastErr) throw new UserFacingError('No extractor is configured. Deploy with the yt-dlp container, or set COBALT_API_URL, YTDLP_API_URL or the Tailscale secrets.');
+  const note = tailscaleSkipNote(env);
+  if (!lastErr) {
+    throw new UserFacingError(
+      note ||
+        'No extractor is configured. Set COBALT_API_URL, or YTDLP_API_URL, or turn on FFMPEG with the Tailscale secrets, or deploy with the yt-dlp container.'
+    );
+  }
+  // Say why your own machines weren't tried, unless the post itself is the problem.
+  if (note && lastErr instanceof UserFacingError && !lastErr.final) lastErr.userMessage += `\n\n${note}`;
   throw lastErr;
 }
 
