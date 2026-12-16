@@ -8,7 +8,10 @@
 import { containerKey } from './container.ts';
 import { checkNode, listNodes, nodeUrl, poolConfigured, shuffle, staticNodes, tailscaleSkipNote, type YtdlpNode } from './nodes.ts';
 import { cobaltOptions, ytdlpOptions, type Prefs } from './prefs.ts';
+import { guessType } from './storage.ts';
 import type { Env, Link, MediaItem, MediaKind } from './types.ts';
+
+export { guessType };
 
 export class UserFacingError extends Error {
   userMessage: string;
@@ -322,16 +325,3 @@ async function ytdlpResult(res: Response, who: string): Promise<MediaItem[]> {
   return [{ response: res, filename, meta, type: guessType(filename, res.headers.get('content-type')) || 'video' }];
 }
 
-export function guessType(filename: string | null | undefined, contentType?: string | null): MediaKind | null {
-  const ct = (contentType || '').toLowerCase();
-  if (ct.startsWith('image/gif')) return 'animation';
-  if (ct.startsWith('image/')) return 'photo';
-  if (ct.startsWith('audio/')) return 'audio';
-  if (ct.startsWith('video/')) return 'video';
-  const ext = (filename || '').split('.').pop()?.toLowerCase() ?? '';
-  if (['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(ext)) return 'photo';
-  if (['mp4', 'mov', 'webm', 'mkv', 'm4v'].includes(ext)) return 'video';
-  if (ext === 'gif') return 'animation';
-  if (['mp3', 'm4a', 'opus', 'ogg', 'wav'].includes(ext)) return 'audio';
-  return null;
-}

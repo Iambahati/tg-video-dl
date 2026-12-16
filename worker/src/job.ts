@@ -4,6 +4,9 @@
 import { linkSecret, limits } from './config.ts';
 import { findSaved, insertVideo, setFileId } from './db.ts';
 import { UserFacingError, WakingUpError, guessType, resolveMedia } from './extractors.ts';
+import { handleDeadJob, reportFailure } from './failures.ts';
+import { claim, inflightKey, release } from './inflight.ts';
+import { checkStorage } from './library.ts';
 import { signedUrl } from './links.ts';
 import { contentDisposition, defaultPrefs, fileName, loadPrefs, variantOf } from './prefs.ts';
 import { TooLargeError, contentTypeFor, fmtBytes, objectKey, pickExtension, putResponse, sha256Hex } from './storage.ts';
@@ -11,7 +14,7 @@ import { BOT_UPLOAD_LIMIT, fileIdOf, tg } from './telegram.ts';
 import type { UploadFile } from './telegram.ts';
 import type { Env, Job, MediaKind, SavedRow, TgMessage } from './types.ts';
 
-export type JobResult = { cached: boolean; count: number } | { error: string } | { retryAfter: number };
+export type JobResult = { cached: boolean; count: number } | { error: string } | { retryAfter: number } | { waiting: true };
 
 export interface JobOptions {
   /** The queue will run this job again, so a sleeping yt-dlp machine needn't hold it open. */
@@ -26,6 +29,7 @@ export async function processJob(job: Job, env: Env, opts: JobOptions = {}): Pro
   const bot = tg(env);
   const { chatId, link } = job;
   const status = (text: string) => (job.statusId ? bot.editMessageText(chatId, job.statusId, text) : null);
+  let lock: string | null = null;
 
   try {
     // Settings as they were when the link was sent (older queued jobs: as they are now).
@@ -42,6 +46,14 @@ export async function processJob(job: Job, env: Env, opts: JobOptions = {}): Pro
       if (job.statusId) await bot.deleteMessage(chatId, job.statusId);
       return { cached: true, count: saved.length };
     }
+
+    // The same link with the same settings already downloading for another message? Wait for it.
+    const key = inflightKey(link.url, variant);
+    if (!(await claim(env, key, job))) {
+      await status('⏳ This link is already being saved for an earlier message. It will come here too when that finishes.');
+      return { waiting: true };
+    }
+    lock = key;
 
     await status(`⏳ Fetching from ${link.label}…`);
     const { items, via } = await resolveMedia(link, env, { deferWake: !!opts.canWait, prefs });
@@ -121,6 +133,17 @@ export async function processJob(job: Job, env: Env, opts: JobOptions = {}): Pro
     await status('📤 Sending…');
     await deliver(job, env, rows);
     if (job.statusId) await bot.deleteMessage(chatId, job.statusId);
+    // Anyone who sent the same link meanwhile gets the same files.
+    for (const waiter of await release(env, lock, job)) {
+      try {
+        await deliver(waiter, env, rows);
+        if (waiter.statusId) await bot.deleteMessage(waiter.chatId, waiter.statusId);
+      } catch (e) {
+        console.error('could not send to a waiting chat', waiter.chatId, e);
+      }
+    }
+    lock = null;
+    await checkStorage(env).catch((e) => console.error('storage check failed', e));
     return { cached: false, count: rows.length };
   } catch (err) {
     if (err instanceof WakingUpError && opts.canWait) {
@@ -144,10 +167,18 @@ export async function processJob(job: Job, env: Env, opts: JobOptions = {}): Pro
       status: 'failed',
       error_message: String(err instanceof Error ? err.message : err).slice(0, 500),
     }).catch(() => {});
-    if (job.statusId) await bot.editMessageText(chatId, job.statusId, `❌ ${msg}`);
-    else await bot.sendMessage(chatId, `❌ ${msg}`, { reply_parameters: { message_id: job.replyTo } });
+    await reportFailure(env, job, msg);
+    if (lock) for (const waiter of await release(env, lock, job)) await reportFailure(env, waiter, msg).catch(() => {});
     return { error: msg };
   }
+}
+
+/** The queue gave up on this job (dead-letter queue): free its claim and tell everyone waiting. */
+export async function giveUp(job: Job, env: Env, attempts: number): Promise<void> {
+  const variant = await variantOf(job.prefs || defaultPrefs(env));
+  const waiters = await release(env, inflightKey(job.link.url, variant), job).catch(() => [] as Job[]);
+  await handleDeadJob(env, job, attempts);
+  for (const w of waiters) await handleDeadJob(env, w, attempts).catch(() => {});
 }
 
 async function fetchMedia(url: string | undefined): Promise<Response> {
@@ -180,9 +211,7 @@ export async function deliver(job: Job, env: Env, rows: SavedRow[]): Promise<voi
     const kind: MediaKind = sendAs === 'file' && guessed !== 'photo' ? 'document' : guessed;
     const watch = await signedUrl(job.baseUrl, row.r2_key, secret, { ttlSeconds: linkTtlSeconds });
     const download = await signedUrl(job.baseUrl, row.r2_key, secret, { ttlSeconds: linkTtlSeconds, download: true });
-    const buttons = canUseButtons(job.baseUrl)
-      ? { inline_keyboard: [[{ text: '▶️ Watch', url: watch }, { text: '⬇️ Download', url: download }]] }
-      : undefined;
+    const buttons = fileKeyboard(job.baseUrl, watch, download, row.id);
     const caption = captionFor(job, row, i, rows.length);
     const extra = { caption, reply_parameters: { message_id: job.replyTo, allow_sending_without_reply: true }, reply_markup: buttons };
 
@@ -218,7 +247,7 @@ export async function deliver(job: Job, env: Env, rows: SavedRow[]): Promise<voi
       }
     }
     const fid = fileIdOf(sent);
-    if (fid && row.id && fid !== row.telegram_file_id) await setFileId(env.DB, row.id, fid);
+    if (fid && row.id && fid !== row.telegram_file_id) await setFileId(env.DB, row.id, fid, sentKind(sent));
   }
 }
 
@@ -227,6 +256,24 @@ function captionFor(job: Job, row: SavedRow, i: number, n: number): string {
   const title = row.title ? `\n${row.title}` : '';
   const text = `${head}${title}\n${job.sourceUrl}`;
   return text.length > 1000 ? text.slice(0, 999) + '…' : text;
+}
+
+/** Watch / Download (when the links can be buttons) and Delete under each saved file. */
+export function fileKeyboard(baseUrl: string, watch: string, download: string, id: number | undefined) {
+  const rows: { text: string; url?: string; callback_data?: string }[][] = [];
+  if (canUseButtons(baseUrl)) rows.push([{ text: '▶️ Watch', url: watch }, { text: '⬇️ Download', url: download }]);
+  if (id) rows.push([{ text: '🗑 Delete from R2', callback_data: `rm:${id}` }]);
+  return rows.length ? { inline_keyboard: rows } : undefined;
+}
+
+function sentKind(msg: TgMessage | null): MediaKind | null {
+  if (!msg) return null;
+  if (msg.video) return 'video';
+  if (msg.photo) return 'photo';
+  if (msg.animation) return 'animation';
+  if (msg.audio) return 'audio';
+  if (msg.document) return 'document';
+  return null;
 }
 
 // Telegram only accepts https URL buttons on public hosts.

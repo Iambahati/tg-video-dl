@@ -1,4 +1,5 @@
 // R2 helpers: object keys and streaming uploads.
+import type { MediaKind } from './types.ts';
 
 export const PART_SIZE = 10 * 1024 * 1024; // R2 multipart: every part except the last must be the same size (>= 5 MiB)
 
@@ -142,4 +143,19 @@ export function fmtBytes(n: number): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+/** What a saved file is, from its name or content type. */
+export function guessType(filename: string | null | undefined, contentType?: string | null): MediaKind | null {
+  const ct = (contentType || '').toLowerCase();
+  if (ct.startsWith('image/gif')) return 'animation';
+  if (ct.startsWith('image/')) return 'photo';
+  if (ct.startsWith('audio/')) return 'audio';
+  if (ct.startsWith('video/')) return 'video';
+  const ext = (filename || '').split('.').pop()?.toLowerCase() ?? '';
+  if (['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(ext)) return 'photo';
+  if (['mp4', 'mov', 'webm', 'mkv', 'm4v'].includes(ext)) return 'video';
+  if (ext === 'gif') return 'animation';
+  if (['mp3', 'm4a', 'opus', 'ogg', 'wav'].includes(ext)) return 'audio';
+  return null;
 }

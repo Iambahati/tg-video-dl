@@ -128,6 +128,13 @@ const mock = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'audio/ogg', 'content-length': 4000, 'x-filename': 'tiktok_6.opus', 'x-title': 'Song', 'x-uploader': 'Band' });
       return res.end(media(4000));
     }
+    if (link.includes('/video/7')) {
+      // A slow download, so the same link sent again arrives while this one is still running.
+      downloadsBy.render++;
+      await new Promise((r) => setTimeout(r, 2500));
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': SMALL.length, 'x-filename': 'tiktok_7.mp4', 'x-title': 'Slow one' });
+      return res.end(SMALL);
+    }
     if (link.includes('/video/3') || link.includes('/video/5')) {
       downloadsBy.render++;
       res.writeHead(200, {
@@ -233,13 +240,13 @@ const send = (message, headers = {}) =>
     headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': secret, ...headers },
     body: JSON.stringify({ update_id: updateId++, message: { message_id: updateId, date: 0, chat: { id: USER, type: 'private' }, from: { id: USER }, ...message } }),
   });
-const press = (data, messageId) =>
+const press = (data, messageId, message = {}) =>
   fetch(`${base}/telegram`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': secret },
     body: JSON.stringify({
       update_id: updateId++,
-      callback_query: { id: `cq${updateId}`, from: { id: USER }, data, message: { message_id: messageId, date: 0, chat: { id: USER, type: 'private' } } },
+      callback_query: { id: `cq${updateId}`, from: { id: USER }, data, message: { message_id: messageId, date: 0, chat: { id: USER, type: 'private' }, ...message } },
     }),
   });
 const callsSince = (n) => calls.slice(n);
@@ -504,6 +511,97 @@ try {
       await waitFor(async () => calls.at(-1)?.method === 'answerCallbackQuery');
       await run();
       assert.equal(downloadsBy.render, before + 1, 'back on the defaults, the first copy is sent again');
+    });
+  }
+
+  if (!CONTAINER) {
+    await check('a failed link gets a Retry button that runs it again, and /failed lists it', async () => {
+      const n = calls.length;
+      await send({ text: 'https://www.instagram.com/reel/PRIVATE2/' });
+      const e = await waitFor(async () => callsSince(n).find((c) => c.method === 'editMessageText' && c.params.text.startsWith('❌')));
+      const retry = e.params.reply_markup.inline_keyboard[0][0];
+      assert.equal(retry.text, '🔁 Retry');
+      const n2 = calls.length;
+      await press(retry.callback_data, e.params.message_id, { text: e.params.text });
+      await waitFor(async () => callsSince(n2).find((c) => c.method === 'editMessageText' && /Queued again/.test(c.params.text)));
+      const again = await waitFor(async () => callsSince(n2).find((c) => c.method === 'editMessageText' && c.params.text.startsWith('❌')));
+      assert.notEqual(again.params.reply_markup.inline_keyboard[0][0].callback_data, retry.callback_data, 'the new failure has its own Retry');
+      const n3 = calls.length;
+      await send({ text: '/failed' });
+      const f = await waitFor(async () => callsSince(n3).find((c) => c.method === 'sendMessage' && /failed in the last 30 days/.test(c.params.text)));
+      assert.match(f.params.text, /PRIVATE2/);
+      assert.match(f.params.reply_markup.inline_keyboard[0][0].callback_data, /^rt:\d+$/);
+    });
+
+    await check('the same link sent twice quickly is downloaded once, and both messages get it', async () => {
+      const n = calls.length;
+      const before = downloadsBy.render;
+      await send({ text: 'https://www.tiktok.com/@u/video/7' });
+      await sleep(300);
+      await send({ text: 'https://www.tiktok.com/@u/video/7?again=1' });
+      await waitFor(async () => callsSince(n).filter((c) => c.method === 'sendVideo').length >= 2, 60000);
+      // Local queues run one job at a time, so here the second one finds the saved copy; the
+      // waiting path for jobs that do run side by side on Cloudflare is in test/library.test.ts.
+      assert.equal(downloadsBy.render, before + 1);
+    });
+
+    await check('Delete asks first, then removes the file from R2 so its links stop working', async () => {
+      const v = calls.find((c) => c.method === 'sendVideo' && c.params.reply_markup?.inline_keyboard?.flat().some((b) => b.callback_data?.startsWith('rm:')));
+      const keyboard = v.params.reply_markup;
+      const del = keyboard.inline_keyboard.flat().find((b) => b.callback_data?.startsWith('rm:'));
+      const watch = keyboard.inline_keyboard[0][0].url.replace('https://tg-video-dl.example.workers.dev', base);
+      assert.equal((await fetch(watch)).status, 200);
+      const n = calls.length;
+      await press(del.callback_data, 4242, { reply_markup: keyboard });
+      const ask = await waitFor(async () => callsSince(n).find((c) => c.method === 'editMessageReplyMarkup'));
+      const sure = ask.params.reply_markup.inline_keyboard.flat().find((b) => b.callback_data?.startsWith('rmy:'));
+      assert.ok(sure, 'asks before deleting');
+      assert.equal((await fetch(watch)).status, 200, 'nothing deleted yet');
+      const n2 = calls.length;
+      await press(sure.callback_data, 4242, { reply_markup: ask.params.reply_markup });
+      await waitFor(async () => callsSince(n2).find((c) => c.method === 'answerCallbackQuery' && /Deleted from R2/.test(c.params.text || '')));
+      assert.equal((await fetch(watch)).status, 404);
+    });
+
+    await check('/find searches saved titles; /storage shows how full R2 is', async () => {
+      const n = calls.length;
+      await send({ text: '/find home clip' });
+      const f = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && c.params.parse_mode === 'HTML'));
+      assert.match(f.params.text, /Home clip 3/);
+      assert.doesNotMatch(f.params.text, /Slow one/);
+      const n2 = calls.length;
+      await send({ text: '/storage' });
+      const s = await waitFor(async () => callsSince(n2).find((c) => c.method === 'sendMessage' && /^R2: /.test(c.params.text)));
+      assert.match(s.params.text, /^R2: [\d.]+ MB of 10\.00 GB \(\d+%\), \d+ files\./);
+      assert.match(s.params.reply_markup.inline_keyboard[0][0].callback_data, /^rm:\d+$/);
+    });
+
+    await check('inline sharing: @bot plus a word offers your saved files, and only to you', async () => {
+      const inline = async (from, query) => {
+        const n = calls.length;
+        await fetch(`${base}/telegram`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': secret },
+          body: JSON.stringify({ update_id: updateId++, inline_query: { id: `iq${updateId}`, from: { id: from }, query, offset: '' } }),
+        });
+        return (await waitFor(async () => callsSince(n).find((c) => c.method === 'answerInlineQuery'))).params;
+      };
+      const mine = await inline(USER, 'slow');
+      assert.equal(mine.results.length, 1);
+      assert.equal(mine.results[0].type, 'video');
+      assert.match(mine.results[0].video_file_id, /^FILE_/);
+      assert.equal(mine.is_personal, true);
+      assert.equal((await inline(999, 'slow')).results.length, 0);
+    });
+
+    await check('the Monday summary goes to the channel', async () => {
+      const n = calls.length;
+      assert.equal((await fetch(`${base}/__scheduled?cron=0+6+*+*+1`)).status, 200);
+      const m = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /Your week/.test(c.params.text)));
+      assert.equal(Number(m.params.chat_id), ALERT_CHAT);
+      assert.match(m.params.text, /Saved: \d+ files?/);
+      assert.match(m.params.text, /Failed: \d+\. \/failed/);
+      assert.equal((await fetch(`${base}/__scheduled?cron=0+3+*+*+*`)).status, 200); // nightly cleanup: KEEP_DAYS is off
     });
   }
 

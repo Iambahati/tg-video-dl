@@ -26,6 +26,12 @@ export interface Env {
   WAKE_RETRY_SECONDS?: string;
   /** Where machine alerts go; defaults to the first ALLOWED_CHAT_IDS entry, then ALLOWED_USER_ID. */
   ALERT_CHAT_ID?: string;
+  /** R2 space to plan for, in GB (default 10, the free allowance); you're warned at 80%. */
+  STORAGE_LIMIT_GB?: string;
+  /** Delete saved files older than this many days (daily, at 03:00 UTC). Empty: keep everything. */
+  KEEP_DAYS?: string;
+  /** "off" stops the Monday summary. */
+  WEEKLY_SUMMARY?: string;
   /** "on" adds your Tailscale yt-dlp machines (with ffmpeg) to the download pool. */
   FFMPEG?: string;
   /** "on" lets the bot fall back to your cobalt instance (COBALT_API_URL) when yt-dlp can't. */
@@ -75,6 +81,8 @@ export interface Job {
   baseUrl: string;
   /** The chat's settings when the link was sent (src/prefs.ts); older jobs have none. */
   prefs?: Prefs;
+  /** Tells this job apart from others for the same link (src/inflight.ts). */
+  id?: string;
 }
 
 export type MediaKind = 'video' | 'photo' | 'audio' | 'animation' | 'document';
@@ -123,12 +131,16 @@ export interface VideoRow {
   r2_key?: string | null;
   content_type?: string | null;
   media_index?: number;
-  status: 'success' | 'failed';
+  /** deleted: removed from R2 by the Delete button or the age cleanup (migrations/0004). */
+  status: 'success' | 'failed' | 'deleted';
   error_message?: string | null;
   /** Which yt-dlp machine downloaded it (migrations/0002_nodes.sql). */
   node?: string | null;
   /** Which settings made this file (prefs.ts variantOf; migrations/0003_settings.sql). */
   variant?: string | null;
+  /** How the file was sent to Telegram (video, audio, document…), for inline sharing. */
+  telegram_kind?: string | null;
+  deleted_at?: string | null;
   created_at?: string;
 }
 
@@ -181,6 +193,15 @@ export interface TgUpdate {
   message?: TgMessage;
   channel_post?: TgMessage;
   callback_query?: TgCallbackQuery;
+  inline_query?: TgInlineQuery;
+}
+
+/** Someone typing @yourbot … in any chat (inline mode, turned on in BotFather). */
+export interface TgInlineQuery {
+  id: string;
+  from: { id: number };
+  query: string;
+  offset: string;
 }
 
 /** A press of an inline keyboard button (the /settings menu). */

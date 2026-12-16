@@ -4,12 +4,17 @@
 //   POST /setup-webhook   points Telegram at this Worker (needs the bot token as X-Setup-Key)
 //   queue consumer        does the actual downloads, so the webhook answers instantly
 //   cron (every 5 min)    checks the yt-dlp machines and alerts the channel when one drops
+//   cron (03:00 daily)    deletes files older than KEEP_DAYS and warns when R2 is 80% full
+//   cron (Mon 06:00 UTC)  the weekly summary
+//   dead-letter queue     jobs that kept failing: reported with a Retry button
 //   YtdlpContainer        Durable Object that runs yt-dlp on Cloudflare Containers
 
 import { isAuthorized, limits, linkSecret, webhookSecret } from './config.ts';
 import { getStats, listRecent } from './db.ts';
-import { processJob } from './job.ts';
-import { signedUrl, verifySigned } from './links.ts';
+import { failedText, handleRetryCallback } from './failures.ts';
+import { giveUp, processJob } from './job.ts';
+import { checkStorage, cleanup, handleDeleteCallback, handleInlineQuery, rowsHtml, searchSaved, storageMessage, weeklySummary } from './library.ts';
+import { verifySigned } from './links.ts';
 import { monitorNodes, nodesText } from './monitor.ts';
 import { PLATFORM_LABELS, extractLinks } from './platforms.ts';
 import { contentDisposition, loadPrefs, type Prefs } from './prefs.ts';
@@ -19,6 +24,10 @@ import { tg } from './telegram.ts';
 import type { Env, Job, TgMessage, TgUpdate } from './types.ts';
 
 export { YtdlpContainer } from './container.ts';
+
+// Must match [triggers] crons in wrangler.toml.
+const DAILY_CRON = '0 3 * * *';
+const WEEKLY_CRON = '0 6 * * 1';
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
@@ -37,6 +46,18 @@ export default {
   },
 
   async queue(batch, env): Promise<void> {
+    // Jobs that used up their retries arrive here from the dead-letter queue.
+    if (batch.queue.endsWith('-failed')) {
+      for (const msg of batch.messages) {
+        try {
+          await giveUp(msg.body, env, msg.attempts);
+        } catch (err) {
+          console.error('could not report a dead job', err instanceof Error ? err.stack : err);
+        }
+        msg.ack();
+      }
+      return;
+    }
     const { wakeRetries, wakeRetrySeconds } = limits(env);
     for (const msg of batch.messages) {
       try {
@@ -53,12 +74,19 @@ export default {
     }
   },
 
-  async scheduled(_controller, env): Promise<void> {
+  async scheduled(controller, env): Promise<void> {
     try {
-      const r = await monitorNodes(env);
-      console.log('node check', r.checks.map((c) => `${c.node.name}:${c.ok ? 'up' : 'down'}`).join(' '), r.alerts);
+      if (controller.cron === DAILY_CRON) {
+        await cleanup(env);
+        await checkStorage(env);
+      } else if (controller.cron === WEEKLY_CRON) {
+        await weeklySummary(env);
+      } else {
+        const r = await monitorNodes(env);
+        console.log('node check', r.checks.map((c) => `${c.node.name}:${c.ok ? 'up' : 'down'}`).join(' '), r.alerts);
+      }
     } catch (e) {
-      console.error('node check failed', e instanceof Error ? e.stack : e);
+      console.error(`cron ${controller.cron} failed`, e instanceof Error ? e.stack : e);
     }
   },
 } satisfies ExportedHandler<Env, Job>;
@@ -79,10 +107,22 @@ async function webhook(request: Request, env: Env, ctx: ExecutionContext): Promi
   const msg = update.message || update.channel_post;
   // Always answer 200, otherwise Telegram keeps re-sending the same update.
   if (update.callback_query) {
+    const cq = update.callback_query;
+    const prefix = (cq.data || '').split(':')[0];
     try {
-      await handleSettingsCallback(update.callback_query, env);
+      if (prefix === 'rt') await handleRetryCallback(cq, env, (job) => enqueue(job, env, ctx));
+      else if (prefix === 'rm' || prefix === 'rmy' || prefix === 'rmn') await handleDeleteCallback(cq, env);
+      else await handleSettingsCallback(cq, env);
     } catch (err) {
-      console.error('settings tap failed', err instanceof Error ? err.stack : err);
+      console.error('button tap failed', err instanceof Error ? err.stack : err);
+      await tg(env).answerCallbackQuery(cq.id, 'Something went wrong.');
+    }
+  }
+  if (update.inline_query) {
+    try {
+      await handleInlineQuery(update.inline_query, env);
+    } catch (err) {
+      console.error('inline query failed', err instanceof Error ? err.stack : err);
     }
   }
   if (msg) {
@@ -93,6 +133,11 @@ async function webhook(request: Request, env: Env, ctx: ExecutionContext): Promi
     }
   }
   return new Response('ok');
+}
+
+async function enqueue(job: Job, env: Env, ctx: ExecutionContext): Promise<void> {
+  if (env.JOBS) await env.JOBS.send(job);
+  else ctx.waitUntil(processJob(job, env)); // no queue bound: run in the background (fine for short clips)
 }
 
 function publicBase(request: Request, env: Env): string {
@@ -121,6 +166,21 @@ async function handleMessage(msg: TgMessage, env: Env, ctx: ExecutionContext, ba
   if (command === 'stats') return bot.sendMessage(chatId, await statsText(env, msg));
   if (command === 'recent') return sendRecent(env, msg, baseUrl);
   if (command === 'nodes') return bot.sendMessage(chatId, await nodesText(env));
+  if (command === 'failed') {
+    const f = await failedText(env, chatId);
+    return bot.sendMessage(chatId, f.text, { reply_markup: f.reply_markup });
+  }
+  if (command === 'storage') {
+    const s = await storageMessage(env);
+    return bot.sendMessage(chatId, s.text, { reply_markup: s.reply_markup });
+  }
+  if (command === 'find') {
+    const words = text.replace(/^\/\S+\s*/, '').split(/\s+/).filter(Boolean);
+    if (!words.length) return bot.sendMessage(chatId, 'Put what to look for after /find, like /find cat video. It searches titles, authors and links.');
+    const rows = await searchSaved(env, words, { userId: msg.from?.id ?? null, chatId });
+    if (!rows.length) return bot.sendMessage(chatId, `Nothing saved matches "${words.join(' ')}".`);
+    return bot.sendMessage(chatId, await rowsHtml(env, rows, baseUrl), { parse_mode: 'HTML' });
+  }
   if (command === 'settings') {
     const prefs = await loadPrefs(env, chatId);
     return bot.sendMessage(chatId, settingsText(prefs), { reply_markup: mainKeyboard(prefs) });
@@ -151,9 +211,9 @@ async function handleMessage(msg: TgMessage, env: Env, ctx: ExecutionContext, ba
       sourceUrl: link.url,
       baseUrl,
       prefs,
+      id: crypto.randomUUID(),
     };
-    if (env.JOBS) await env.JOBS.send(job);
-    else ctx.waitUntil(processJob(job, env)); // no queue bound: run in the background (fine for short clips)
+    await enqueue(job, env, ctx);
   }
   if (links.length > maxLinksPerMessage) {
     await bot.sendMessage(chatId, `I took the first ${maxLinksPerMessage} links; send the rest in another message.`);
@@ -169,13 +229,14 @@ function helpText(): string {
     "Paste a link and I'll save the video to R2 and send it back here.\n\n" +
     `${supportedLine()}\n\n` +
     'Files up to 50 MB arrive as Telegram videos. Bigger ones come as Watch / Download links to your R2 copy.\n\n' +
-    'Commands:\n/settings - quality, codec, audio format, subtitles, file names and more\n/audio <link> - save only the sound\n/mute <link> - save the video without sound\n/stats - your download stats\n/recent - last 10 downloads, with fresh links\n/nodes - which download machines are online\n/id - show your user and chat IDs'
+    'To share a saved video in any chat, type @ and this bot\'s name there, then a word from its title.\n\n' +
+    'Commands:\n/settings - quality, codec, audio format, subtitles, file names and more\n/audio <link> - save only the sound\n/mute <link> - save the video without sound\n/find <words> - search what you have saved\n/recent - last 10 downloads, with fresh links\n/failed - links that failed, with Retry buttons\n/storage - how full R2 is, and the biggest files\n/stats - your download stats\n/nodes - which download machines are online\n/id - show your user and chat IDs'
   );
 }
 
 async function statsText(env: Env, msg: TgMessage): Promise<string> {
   const s = await getStats(env.DB, msg.from?.id ?? null, msg.chat.id);
-  const lines = [`Downloaded: ${s.total_success} (failed: ${s.total_failed})`, `Total size: ${fmtBytes(s.total_bytes)}`];
+  const lines = [`Downloaded: ${s.total_success} (failed: ${s.total_failed})`, `Stored in R2: ${fmtBytes(s.total_bytes)}`];
   const entries = Object.entries(s.by_platform);
   if (entries.length) {
     lines.push('', 'By platform:');
@@ -184,25 +245,11 @@ async function statsText(env: Env, msg: TgMessage): Promise<string> {
   return lines.join('\n');
 }
 
-const esc = (s: unknown): string => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
 async function sendRecent(env: Env, msg: TgMessage, baseUrl: string) {
   const bot = tg(env);
   const rows = await listRecent(env.DB, msg.from?.id ?? null, msg.chat.id, 10);
   if (!rows.length) return bot.sendMessage(msg.chat.id, 'No downloads yet.');
-  const { linkTtlSeconds } = limits(env);
-  const parts: string[] = [];
-  for (const r of rows) {
-    const title = r.title || r.source_url;
-    let line = `[${esc(r.platform)}] ${esc(title)}\n${esc(r.source_url)}`;
-    if (r.r2_key) {
-      const w = await signedUrl(baseUrl, r.r2_key, linkSecret(env), { ttlSeconds: linkTtlSeconds });
-      const d = await signedUrl(baseUrl, r.r2_key, linkSecret(env), { ttlSeconds: linkTtlSeconds, download: true });
-      line += `\n<a href="${esc(w)}">Watch</a> · <a href="${esc(d)}">Download</a> · ${fmtBytes(r.filesize_bytes || 0)}`;
-    }
-    parts.push(line);
-  }
-  return bot.sendMessage(msg.chat.id, parts.join('\n\n'), { parse_mode: 'HTML' });
+  return bot.sendMessage(msg.chat.id, await rowsHtml(env, rows, baseUrl), { parse_mode: 'HTML' });
 }
 
 // ---- signed file links --------------------------------------------------------
@@ -267,7 +314,10 @@ async function setupWebhook(request: Request, env: Env): Promise<Response> {
         { command: 'settings', description: 'Quality, codec, audio, subtitles, file names' },
         { command: 'audio', description: 'Save only the sound of a link' },
         { command: 'mute', description: 'Save a video without sound' },
+        { command: 'find', description: 'Search what you have saved' },
         { command: 'recent', description: 'Last 10 downloads with fresh links' },
+        { command: 'failed', description: 'Links that failed, with Retry buttons' },
+        { command: 'storage', description: 'How full R2 is, and the biggest files' },
         { command: 'stats', description: 'Download stats' },
         { command: 'nodes', description: 'Which download machines are online' },
         { command: 'id', description: 'Show your user and chat IDs' },

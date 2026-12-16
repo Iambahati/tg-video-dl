@@ -76,7 +76,7 @@ export function tg(env: Env) {
       call<boolean>('setWebhook', {
         url,
         secret_token,
-        allowed_updates: ['message', 'channel_post', 'callback_query'],
+        allowed_updates: ['message', 'channel_post', 'callback_query', 'inline_query'],
         drop_pending_updates: false,
       }),
   };

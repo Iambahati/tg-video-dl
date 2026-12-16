@@ -35,8 +35,8 @@ export async function insertVideo(db: D1Database, row: VideoRow): Promise<number
   return res.meta?.last_row_id;
 }
 
-export async function setFileId(db: D1Database, id: number, fileId: string): Promise<void> {
-  await db.prepare('UPDATE videos SET telegram_file_id = ? WHERE id = ?').bind(fileId, id).run();
+export async function setFileId(db: D1Database, id: number, fileId: string, kind: string | null = null): Promise<void> {
+  await db.prepare('UPDATE videos SET telegram_file_id = ?, telegram_kind = ? WHERE id = ?').bind(fileId, kind, id).run();
 }
 
 /** Successful saves of the same post, oldest first per media item. */
@@ -73,7 +73,7 @@ export async function getStats(db: D1Database, userId: number | null, chatId: nu
   const row = await db
     .prepare(
       `SELECT
-         COUNT(*) FILTER (WHERE status = 'success') AS total_success,
+         COUNT(*) FILTER (WHERE status IN ('success', 'deleted')) AS total_success,
          COUNT(*) FILTER (WHERE status = 'failed') AS total_failed,
          COALESCE(SUM(filesize_bytes) FILTER (WHERE status = 'success'), 0) AS total_bytes
        FROM videos WHERE ${where}`

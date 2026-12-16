@@ -100,10 +100,19 @@ jobs:
           # The cobalt switch: set the repository variable COBALT to "on" to use your cobalt
           # instance as a backup when yt-dlp can't get a post.
           COBALT: ${{ vars.COBALT }}
+          # Storage: KEEP_DAYS (delete files older than this every night), STORAGE_LIMIT_GB
+          # (warned at 80%) and WEEKLY_SUMMARY ("off" stops it) override wrangler.toml when set.
+          KEEP_DAYS: ${{ vars.KEEP_DAYS }}
+          STORAGE_LIMIT_GB: ${{ vars.STORAGE_LIMIT_GB }}
+          WEEKLY_SUMMARY: ${{ vars.WEEKLY_SUMMARY }}
+          ALERT_CHAT_ID: ${{ vars.ALERT_CHAT_ID }}
         run: |
           extra=""
           if [ -n "$FFMPEG" ]; then extra="--var FFMPEG:$FFMPEG"; fi
           if [ -n "$COBALT" ]; then extra="$extra --var COBALT:$COBALT"; fi
+          for v in KEEP_DAYS STORAGE_LIMIT_GB WEEKLY_SUMMARY ALERT_CHAT_ID; do
+            if [ -n "${!v}" ]; then extra="$extra --var $v:${!v}"; fi
+          done
           if [ "$USE_CONTAINERS" = "true" ]; then
             npm run deploy:containers -- $extra | tee deploy.log
           else

@@ -1,4 +1,4 @@
-// Creates the R2 bucket, D1 database and queue if they don't exist yet, writes the D1
+// Creates the R2 bucket, D1 database and queues if they don't exist yet, writes the D1
 // database_id into wrangler.toml, and applies migrations. Safe to run on every deploy.
 // Needs CLOUDFLARE_API_TOKEN (+ CLOUDFLARE_ACCOUNT_ID) in the environment, or `wrangler login`.
 import { execFileSync } from 'node:child_process';
@@ -28,9 +28,12 @@ const wrangler = (args, { allowFail = false } = {}) => {
 const r2 = wrangler(['r2', 'bucket', 'create', bucket], { allowFail: true });
 console.log(/already exists|already own/i.test(r2) ? `R2 bucket ${bucket}: exists` : `R2 bucket ${bucket}: created`);
 
-// Queue
-const q = wrangler(['queues', 'create', queue], { allowFail: true });
-console.log(/already (exists|taken)/i.test(q) ? `Queue ${queue}: exists` : `Queue ${queue}: created`);
+// Queues: the jobs, and the dead-letter queue for jobs that keep failing.
+const deadLetter = pick(/dead_letter_queue\s*=\s*"([^"]+)"/);
+for (const name of [queue, deadLetter].filter(Boolean)) {
+  const q = wrangler(['queues', 'create', name], { allowFail: true });
+  console.log(/already (exists|taken)/i.test(q) ? `Queue ${name}: exists` : `Queue ${name}: created`);
+}
 
 // D1
 let list = JSON.parse(wrangler(['d1', 'list', '--json']));

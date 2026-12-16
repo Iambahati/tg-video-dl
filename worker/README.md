@@ -74,6 +74,8 @@ You already have this if you've run the Python bot:
   ask @userinfobot). Several IDs can be comma-separated.
 - To use it in a **channel**: add the bot to the channel as an admin, post `/id` there, and put
   the channel's chat ID (starts with `-100`) in `ALLOWED_CHAT_IDS` in `wrangler.toml`.
+- For **inline sharing** (`@yourbot cat` in any chat), turn on inline mode: in @BotFather send
+  `/setinline`, pick your bot and type a placeholder such as `Search your saved videos`.
 
 **Note:** once the webhook is set, Telegram stops delivering updates to long polling, so stop
 the Python bot (`bot.py`) when you switch to the Worker. To go back, run
@@ -86,6 +88,9 @@ the Python bot (`bot.py`) when you switch to the Worker. To go back, run
 - Create an API token: My Profile → API Tokens → Create Token → **Edit Cloudflare Workers**
   template, then add **D1: Edit**, **Queues: Edit** and, for option C, **Containers: Edit**.
 - Note your **Account ID** (Workers & Pages overview page).
+- Turn on **R2** once: R2 Object Storage in the dashboard → complete the checkout that adds an
+  R2 subscription. Cloudflare needs this even on the free plan and will likely ask for a card;
+  the first 10 GB a month cost nothing, and `/storage` plus `KEEP_DAYS` keep you inside that.
 
 ### 3. Run yt-dlp for free
 
@@ -225,8 +230,8 @@ needed if you open cobalt's web page to other people. Expose cobalt the same way
 ### 4a. Deploy with GitHub Actions (recommended)
 
 `.github/workflows/deploy-worker.yml` runs the tests and builds the yt-dlp image on every pull
-request. On every push to `master` it creates the R2 bucket, D1 database and queue if they're
-missing, deploys the Worker, uploads the secrets and points the Telegram webhook at it.
+request. On every push to `master` it creates the R2 bucket, D1 database and both queues (jobs and
+the dead-letter queue) if they're missing, applies the D1 migrations, deploys the Worker, uploads the secrets and points the Telegram webhook at it.
 
 Repository secrets it reads (Settings → Secrets and variables → Actions):
 
@@ -252,7 +257,7 @@ Then run the workflow (Actions → Deploy Cloudflare Worker → Run workflow) or
 cd worker
 npm install
 npx wrangler login
-npm run setup            # creates R2 bucket, D1 database, queue; applies migrations
+npm run setup            # creates R2 bucket, D1 database, both queues; applies migrations
 npx wrangler deploy      # free setup; prints https://tg-video-dl.<you>.workers.dev
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put ALLOWED_USER_ID
@@ -268,8 +273,44 @@ from your bot token, so the Worker ignores requests that don't come from Telegra
 ### 5. Use it
 
 Send the bot a link. Commands: `/settings`, `/audio <link>` (just the sound), `/mute <link>`
-(video without sound), `/recent` (last 10 with fresh links), `/stats`, `/nodes` (which yt-dlp
-machines are ready), `/id`, `/help`.
+(video without sound), `/find <words>` (search what you've saved), `/recent` (last 10 with
+fresh links), `/failed` (links that failed, with Retry buttons), `/storage` (how full R2 is),
+`/stats`, `/nodes` (which yt-dlp machines are ready), `/id`, `/help`.
+
+#### When something fails
+
+Every failure says why on the link's status message, with a 🔁 Retry button that puts the same
+link and settings back on the queue. `/failed` lists the last 30 days' failures with a button
+each. A job that keeps crashing (for example while D1 or R2 has a bad moment) is tried 4 times,
+then moves to a dead-letter queue (`tg-video-dl-jobs-failed`), and the bot reports it the same
+way instead of leaving the status at "Fetching".
+
+If the same link (with the same settings) arrives again while it's still downloading, the
+second message waits for the first download and gets the same file, so nothing is stored twice.
+
+#### Storage
+
+`/storage` shows how much of `STORAGE_LIMIT_GB` (default 10, the free allowance) is used and the
+five biggest files, each with a Delete button. When R2 passes 80% you get one warning in the
+alert chat. Set `KEEP_DAYS` (say `90`) to delete files older than that every night at 03:00 UTC.
+When you deploy with GitHub Actions, set `KEEP_DAYS`, `STORAGE_LIMIT_GB`, `WEEKLY_SUMMARY` and
+`ALERT_CHAT_ID` as repository variables (Settings → Secrets and variables → Actions →
+Variables) rather than editing `wrangler.toml`.
+Each saved file also has a 🗑 Delete from R2 button; it asks once before deleting. Deleting only
+removes the R2 copy: the video already in your Telegram chat stays, but its Watch/Download links
+stop working, and sending the link again downloads it again.
+
+#### Sharing in any chat
+
+With inline mode on (step 1), type `@yourbot` and a word from a title in any chat, then pick a
+file; Telegram sends it straight from its own copy. Only you (ALLOWED_USER_ID) get results, and
+only files Telegram already has: ones over 50 MB live in R2 only, so share their links instead.
+
+#### Weekly summary
+
+Every Monday at 06:00 UTC (09:00 in Nairobi) the alert chat gets what was saved that week by
+platform, what failed, how full R2 is, what the cleanup deleted and any machine that's down.
+`WEEKLY_SUMMARY = "off"` stops it.
 
 #### /settings
 
@@ -330,7 +371,10 @@ reachable through the Worker and checks a key derived from your bot token as wel
 | `LINK_TTL_DAYS` | `7` | how long Watch/Download links work |
 | `ALLOWED_CHAT_IDS` | empty | channel/group IDs whose posts are processed |
 | `WAKE_RETRIES`, `WAKE_RETRY_SECONDS` | `3`, `30` | how often a link waiting for a sleeping yt-dlp service is tried again |
-| `ALERT_CHAT_ID` | empty | where machine alerts go (else the first `ALLOWED_CHAT_IDS` entry, else you) |
+| `ALERT_CHAT_ID` | empty | where machine alerts, the storage warning and the weekly summary go (else the first `ALLOWED_CHAT_IDS` entry, else you) |
+| `STORAGE_LIMIT_GB` | `10` | R2 space to plan for; you're warned at 80% |
+| `KEEP_DAYS` | empty | delete files older than this every night; empty keeps everything |
+| `WEEKLY_SUMMARY` | `on` | `off` stops the Monday summary |
 | `TAILSCALE_TAG` | `tag:ytdlp` | option D: machines with this tag join the pool |
 | `TAILSCALE_HOSTS` | empty | option D: use these hostnames instead of the tag |
 | `TAILSCALE_NODE_URL` | `https://{name}` | option D: how to reach a machine (`{name}` is its MagicDNS name) |
