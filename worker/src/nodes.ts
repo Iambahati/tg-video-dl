@@ -54,8 +54,8 @@ export function tailscaleConfigured(env: Env): boolean {
 }
 
 /**
- * The ffmpeg switch (FFMPEG = "on"). Cobalt does the downloads; when it can't, this lets the bot
- * fall back to your Tailscale machines, which run yt-dlp with ffmpeg. Off by default.
+ * The ffmpeg switch (FFMPEG = "on"): adds your Tailscale machines, which run yt-dlp with ffmpeg,
+ * to the download pool next to YTDLP_API_URL. Off by default.
  */
 export function ffmpegOn(env: Env): boolean {
   return ['1', 'on', 'true', 'yes'].includes((env.FFMPEG || '').trim().toLowerCase());

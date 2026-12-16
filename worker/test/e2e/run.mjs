@@ -181,6 +181,7 @@ writeFileSync(
     `EXTRACTORS=${CONTAINER ? 'container,cobalt' : 'ytdlp,cobalt'}`,
     'CONTAINER_INSTANCE=lite',
     'FFMPEG=on',
+    'COBALT=on',
     'TAILSCALE_OAUTH_CLIENT_ID=ts-client',
     'TAILSCALE_OAUTH_CLIENT_SECRET=ts-secret',
     `TAILSCALE_API_BASE=http://127.0.0.1:${MOCK_PORT}/ts`,

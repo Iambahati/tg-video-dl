@@ -9,12 +9,16 @@ workers_dev = true
 enabled = true
 
 [vars]
-# Order to try extractors in. "cobalt" is your own cobalt instance (COBALT_API_URL), tried first;
-# "ytdlp" is the yt-dlp service in ../extractor on your machines (Tailscale and/or YTDLP_API_URL);
-# "container" is yt-dlp on Cloudflare Containers (added by `npm run deploy:containers`, Workers Paid only).
-EXTRACTORS = "cobalt,ytdlp"
-# The ffmpeg switch. "on" lets the bot fall back to your Tailscale machines (yt-dlp with ffmpeg)
-# when cobalt can't get a post. It needs a Tailscale key; without one the machines are skipped
+# Order to try extractors in. "ytdlp" is the yt-dlp service in ../extractor (Render via
+# YTDLP_API_URL, and your Tailscale machines with FFMPEG on); "cobalt" is your own cobalt instance
+# (COBALT_API_URL), used only with COBALT = "on"; "container" is yt-dlp on Cloudflare Containers
+# (added by `npm run deploy:containers`, Workers Paid only).
+EXTRACTORS = "ytdlp,cobalt"
+# The cobalt switch. "on" makes your cobalt instance a backup for when yt-dlp can't get a post.
+# The repository variable COBALT overrides this when deploying.
+COBALT = "off"
+# The ffmpeg switch. "on" adds your Tailscale machines (yt-dlp with ffmpeg) to the pool next
+# to YTDLP_API_URL. It needs a Tailscale key; without one the machines are skipped
 # and a failed download says so. The repository variable FFMPEG overrides this when deploying.
 FFMPEG = "off"
 # Container size, used only with containers: lite (256 MiB), basic (1 GiB), standard-1 (4 GiB) ...
@@ -42,7 +46,7 @@ TAILSCALE_NODE_URL = "https://{name}"
 #   TELEGRAM_BOT_TOKEN   required, from @BotFather
 #   ALLOWED_USER_ID      required, your Telegram user ID (comma-separate several)
 #   YTDLP_COOKIES        optional, containers only: cookies.txt text for posts that need a login (under 16 KB)
-#   COBALT_API_URL       optional fallback, e.g. https://cobalt.example.com/  (your own instance)
+#   COBALT_API_URL       optional backup with COBALT = "on", e.g. https://cobalt.example.com/  (your own instance)
 #   COBALT_API_KEY       the UUID from your cobalt keys.json
 #   YTDLP_API_URL        fixed yt-dlp services (../extractor), comma-separated, e.g. a Render service
 #   YTDLP_API_KEY        the key you set on every yt-dlp machine (the same key everywhere)

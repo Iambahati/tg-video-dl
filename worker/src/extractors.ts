@@ -1,8 +1,8 @@
 // Turns a post URL into downloadable media. A Worker can't run yt-dlp itself, so this calls:
 //   container  the yt-dlp service (../extractor) on Cloudflare Containers, bound as YTDLP_CONTAINER
-//   cobalt     a cobalt instance you host (COBALT_API_URL)
+//   cobalt     a cobalt instance you host (COBALT_API_URL), only with the switch COBALT = "on"
 //   ytdlp      the same yt-dlp service on your machines: Tailscale computers and/or YTDLP_API_URL (nodes.ts)
-// EXTRACTORS sets the order they are tried in, e.g. "cobalt,ytdlp". Tailscale machines are only
+// EXTRACTORS sets the order they are tried in, e.g. "ytdlp,cobalt". Tailscale machines are only
 // used with the ffmpeg switch on (FFMPEG = "on") and a Tailscale key set.
 
 import { containerKey } from './container.ts';
@@ -63,7 +63,7 @@ export async function resolveMedia(link: Link, env: Env, opts: ResolveOptions = 
     const name = new URL(link.url).pathname.split('/').pop();
     return { items: [{ url: link.url, filename: name, type: guessType(name) || 'video' }], via: 'direct' };
   }
-  const order = (env.EXTRACTORS || 'cobalt,ytdlp')
+  const order = (env.EXTRACTORS || 'ytdlp,cobalt')
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
@@ -90,7 +90,7 @@ export async function resolveMedia(link: Link, env: Env, opts: ResolveOptions = 
   if (!lastErr) {
     throw new UserFacingError(
       note ||
-        'No extractor is configured. Set COBALT_API_URL, or YTDLP_API_URL, or turn on FFMPEG with the Tailscale secrets, or deploy with the yt-dlp container.'
+        'No extractor is configured. Set YTDLP_API_URL, or turn on FFMPEG with the Tailscale secrets, or turn on COBALT with COBALT_API_URL, or deploy with the yt-dlp container.'
     );
   }
   // Say why your own machines weren't tried, unless the post itself is the problem.
@@ -100,7 +100,7 @@ export async function resolveMedia(link: Link, env: Env, opts: ResolveOptions = 
 
 function isConfigured(name: ExtractorName, env: Env): boolean {
   if (name === 'container') return !!env.YTDLP_CONTAINER;
-  if (name === 'cobalt') return !!env.COBALT_API_URL;
+  if (name === 'cobalt') return cobaltOn(env) && !!env.COBALT_API_URL;
   if (name === 'ytdlp') return poolConfigured(env);
   return false;
 }
@@ -112,6 +112,11 @@ const EXTRACTORS: Record<ExtractorName, (link: Link, env: Env, opts: ResolveOpti
   ytdlp: viaYtdlp,
 };
 const isExtractor = (name: string): name is ExtractorName => name in EXTRACTORS;
+
+/** The cobalt switch (COBALT = "on"): cobalt is an optional backup, off unless you turn it on. */
+export function cobaltOn(env: Env): boolean {
+  return ['1', 'on', 'true', 'yes'].includes((env.COBALT || '').trim().toLowerCase());
+}
 
 interface CobaltResponse {
   status: string;

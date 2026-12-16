@@ -93,11 +93,15 @@ jobs:
         env:
           USE_CONTAINERS: ${{ vars.USE_CONTAINERS }}
           # The ffmpeg switch: set the repository variable FFMPEG to "on" to let the bot use
-          # your Tailscale machines when cobalt can't get a post. Unset: wrangler.toml decides.
+          # your Tailscale machines too. Unset: wrangler.toml decides.
           FFMPEG: ${{ vars.FFMPEG }}
+          # The cobalt switch: set the repository variable COBALT to "on" to use your cobalt
+          # instance as a backup when yt-dlp can't get a post.
+          COBALT: ${{ vars.COBALT }}
         run: |
           extra=""
           if [ -n "$FFMPEG" ]; then extra="--var FFMPEG:$FFMPEG"; fi
+          if [ -n "$COBALT" ]; then extra="$extra --var COBALT:$COBALT"; fi
           if [ "$USE_CONTAINERS" = "true" ]; then
             npm run deploy:containers -- $extra | tee deploy.log
           else

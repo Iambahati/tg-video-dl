@@ -24,9 +24,11 @@ export interface Env {
   WAKE_RETRY_SECONDS?: string;
   /** Where machine alerts go; defaults to the first ALLOWED_CHAT_IDS entry, then ALLOWED_USER_ID. */
   ALERT_CHAT_ID?: string;
-  /** Tailscale machines to use: by tag (default tag:ytdlp) or by hostname list. */
-  /** "on" lets the bot use your Tailscale yt-dlp machines (with ffmpeg) when cobalt can't. */
+  /** "on" adds your Tailscale yt-dlp machines (with ffmpeg) to the download pool. */
   FFMPEG?: string;
+  /** "on" lets the bot fall back to your cobalt instance (COBALT_API_URL) when yt-dlp can't. */
+  COBALT?: string;
+  /** Tailscale machines to use: by tag (default tag:ytdlp) or by hostname list. */
   TAILSCALE_TAG?: string;
   TAILSCALE_HOSTS?: string;
   /** How to reach a machine; {name} is its MagicDNS name. Default https://{name} (Tailscale Funnel). */
