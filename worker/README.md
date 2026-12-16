@@ -103,9 +103,10 @@ docker compose up -d --build
 curl -s localhost:8080/health   # {"ok": true}
 ```
 
-The image is Alpine with ffmpeg and QuickJS (the JavaScript runtime yt-dlp needs for
-YouTube), and it fetches the newest yt-dlp every time it starts. `docker compose restart`
-updates it right away.
+The image is Debian slim with a full ffmpeg (BtbN's shared build, so ffmpeg and ffprobe
+share one copy of the codecs) and Deno, the JavaScript runtime yt-dlp needs for YouTube.
+It's built in stages with BuildKit, so it carries no build tools, and it fetches the newest
+yt-dlp every time it starts. `docker compose restart` updates it right away.
 
 The Worker needs an HTTPS address for it. Pick one:
 

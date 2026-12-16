@@ -127,7 +127,7 @@ def download(url: str, max_height: int, workdir: str) -> dict:
     }
     if COOKIES_FILE and os.path.exists(COOKIES_FILE):
         opts["cookiefile"] = COOKIES_FILE
-    # YouTube needs a JavaScript runtime; use whichever is installed (the image has QuickJS).
+    # YouTube needs a JavaScript runtime; use whichever is installed (the image has Deno).
     opts["js_runtimes"] = {"deno": {}, "node": {}, "quickjs": {}}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
