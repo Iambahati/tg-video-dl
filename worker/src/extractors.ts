@@ -1,10 +1,11 @@
 // Turns a post URL into downloadable media. A Worker can't run yt-dlp itself, so this calls:
 //   container  the yt-dlp service (../extractor) on Cloudflare Containers, bound as YTDLP_CONTAINER
 //   cobalt     a cobalt instance you host (COBALT_API_URL)
-//   ytdlp      the same yt-dlp service hosted elsewhere (YTDLP_API_URL)
+//   ytdlp      the same yt-dlp service on your machines: Tailscale computers and/or YTDLP_API_URL (nodes.ts)
 // EXTRACTORS sets the order they are tried in, e.g. "container,cobalt".
 
 import { containerKey } from './container.ts';
+import { checkNode, listNodes, nodeUrl, poolConfigured, shuffle, staticNodes, type YtdlpNode } from './nodes.ts';
 import type { Env, Link, MediaItem, MediaKind } from './types.ts';
 
 export class UserFacingError extends Error {
@@ -66,14 +67,14 @@ export async function resolveMedia(link: Link, env: Env): Promise<{ items: Media
       if (err instanceof UserFacingError && !err.retryable && err.final) break;
     }
   }
-  if (!lastErr) throw new UserFacingError('No extractor is configured. Deploy with the yt-dlp container, or set COBALT_API_URL or YTDLP_API_URL.');
+  if (!lastErr) throw new UserFacingError('No extractor is configured. Deploy with the yt-dlp container, or set COBALT_API_URL, YTDLP_API_URL or the Tailscale secrets.');
   throw lastErr;
 }
 
 function isConfigured(name: ExtractorName, env: Env): boolean {
   if (name === 'container') return !!env.YTDLP_CONTAINER;
   if (name === 'cobalt') return !!env.COBALT_API_URL;
-  if (name === 'ytdlp') return !!env.YTDLP_API_URL;
+  if (name === 'ytdlp') return poolConfigured(env);
   return false;
 }
 
@@ -162,38 +163,76 @@ async function viaContainer(link: Link, env: Env): Promise<MediaItem[]> {
   return ytdlpResult(res, 'the yt-dlp container');
 }
 
+// The yt-dlp service (../extractor) on your machines: Tailscale computers that are online and
+// static addresses like a Render service. Each link goes to a random machine that passes its
+// requirements check; if the download fails there for a reason another machine could fix
+// (network, crash, out of disk), the next machine is tried.
 async function viaYtdlp(link: Link, env: Env): Promise<MediaItem[]> {
-  if (!env.YTDLP_API_URL) return [];
+  let nodes: YtdlpNode[];
+  try {
+    nodes = await listNodes(env);
+  } catch (e) {
+    console.error('tailscale lookup failed', e instanceof Error ? e.message : e);
+    nodes = staticNodes(env);
+  }
+  if (!nodes.length) return [];
+
+  const checks = await Promise.all(nodes.map((n) => checkNode(n, env)));
+  const ready = shuffle(checks.filter((c) => c.ok).map((c) => c.node));
+  // Free hosts sleep when idle; wake one only if no machine is ready now.
+  const sleeping = shuffle(checks.filter((c) => !c.ok && c.node.source === 'static').map((c) => c.node));
+
+  let lastErr: unknown;
+  for (const node of ready) {
+    try {
+      return await downloadOn(node, link, env);
+    } catch (err) {
+      lastErr = err;
+      if (!(err instanceof UserFacingError) || !err.retryable || err.final) throw err;
+    }
+  }
+  for (const node of sleeping) {
+    try {
+      await wakeYtdlp(node, env);
+      return await downloadOn(node, link, env);
+    } catch (err) {
+      lastErr = err;
+      if (!(err instanceof UserFacingError) || !err.retryable || err.final) throw err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  const why = checks.map((c) => (c.ok ? '' : `${c.node.name}: ${c.reason}`)).filter(Boolean);
+  throw new UserFacingError(`No yt-dlp machine is online right now${why.length ? ` (${why.join('; ')})` : ''}.`, {
+    retryable: true,
+  });
+}
+
+async function downloadOn(node: YtdlpNode, link: Link, env: Env): Promise<MediaItem[]> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (env.YTDLP_API_KEY) headers.Authorization = `Bearer ${env.YTDLP_API_KEY}`;
-  const base = env.YTDLP_API_URL.endsWith('/') ? env.YTDLP_API_URL : `${env.YTDLP_API_URL}/`;
-  await wakeYtdlp(base);
   let res: Response;
   try {
-    res = await fetch(new URL('download', base).toString(), {
+    res = await fetch(nodeUrl(node, 'download'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ url: link.url, maxHeight: Number(env.VIDEO_QUALITY) || 1080 }),
     });
   } catch {
-    throw new UserFacingError("Couldn't reach the yt-dlp service.", { retryable: true });
+    throw new UserFacingError(`Couldn't reach the yt-dlp machine ${node.name}.`, { retryable: true });
   }
-  return ytdlpResult(res, 'the yt-dlp service');
+  const items = await ytdlpResult(res, `the yt-dlp machine ${node.name}`);
+  return items.map((i) => ({ ...i, node: res.headers.get('x-node') || node.name }));
 }
 
 // Free hosts (Render, Koyeb) put an idle service to sleep and take up to a minute to wake it,
 // showing a placeholder page meanwhile. Ask /health until the real service answers.
-async function wakeYtdlp(base: string, waitMs = 90000): Promise<void> {
+async function wakeYtdlp(node: YtdlpNode, env: Env, waitMs = 90000): Promise<void> {
   const deadline = Date.now() + waitMs;
   for (;;) {
-    try {
-      const r = await fetch(new URL('health', base).toString(), { headers: { Accept: 'application/json' } });
-      const json = (r.headers.get('content-type') || '').includes('json');
-      await r.body?.cancel();
-      if (r.ok && json) return;
-    } catch {}
+    const check = await checkNode(node, env, 10000);
+    if (check.ok) return;
     if (Date.now() >= deadline) {
-      throw new UserFacingError("The yt-dlp service isn't answering. Check that it's running.", { retryable: true });
+      throw new UserFacingError(`The yt-dlp machine ${node.name} isn't answering (${check.reason}).`, { retryable: true });
     }
     await new Promise((resolve) => setTimeout(resolve, 5000));
   }

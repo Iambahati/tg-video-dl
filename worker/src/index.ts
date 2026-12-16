@@ -3,12 +3,14 @@
 //   GET  /f/<key>?sig=…   stream or download a saved file from R2 (signed, expiring)
 //   POST /setup-webhook   points Telegram at this Worker (needs the bot token as X-Setup-Key)
 //   queue consumer        does the actual downloads, so the webhook answers instantly
+//   cron (every 5 min)    checks the yt-dlp machines and alerts the channel when one drops
 //   YtdlpContainer        Durable Object that runs yt-dlp on Cloudflare Containers
 
 import { isAuthorized, limits, linkSecret, webhookSecret } from './config.ts';
 import { getStats, listRecent } from './db.ts';
 import { processJob } from './job.ts';
 import { signedUrl, verifySigned } from './links.ts';
+import { monitorNodes, nodesText } from './monitor.ts';
 import { PLATFORM_LABELS, extractLinks } from './platforms.ts';
 import { fmtBytes } from './storage.ts';
 import { tg } from './telegram.ts';
@@ -42,6 +44,15 @@ export default {
         console.error('queue job crashed', err instanceof Error ? err.stack : err);
         msg.retry();
       }
+    }
+  },
+
+  async scheduled(_controller, env): Promise<void> {
+    try {
+      const r = await monitorNodes(env);
+      console.log('node check', r.checks.map((c) => `${c.node.name}:${c.ok ? 'up' : 'down'}`).join(' '), r.alerts);
+    } catch (e) {
+      console.error('node check failed', e instanceof Error ? e.stack : e);
     }
   },
 } satisfies ExportedHandler<Env, Job>;
@@ -96,6 +107,7 @@ async function handleMessage(msg: TgMessage, env: Env, ctx: ExecutionContext, ba
   if (command === 'id') return bot.sendMessage(chatId, `Your user ID: ${msg.from?.id ?? 'n/a'}\nThis chat's ID: ${chatId}`);
   if (command === 'stats') return bot.sendMessage(chatId, await statsText(env, msg));
   if (command === 'recent') return sendRecent(env, msg, baseUrl);
+  if (command === 'nodes') return bot.sendMessage(chatId, await nodesText(env));
 
   const links = extractLinks(msg);
   if (!links.length) {
@@ -134,7 +146,7 @@ function helpText(): string {
     "Paste a link and I'll save the video to R2 and send it back here.\n\n" +
     `${supportedLine()}\n\n` +
     'Files up to 50 MB arrive as Telegram videos. Bigger ones come as Watch / Download links to your R2 copy.\n\n' +
-    'Commands:\n/stats - your download stats\n/recent - last 10 downloads, with fresh links\n/id - show your user and chat IDs'
+    'Commands:\n/stats - your download stats\n/recent - last 10 downloads, with fresh links\n/nodes - which download machines are online\n/id - show your user and chat IDs'
   );
 }
 
@@ -231,6 +243,7 @@ async function setupWebhook(request: Request, env: Env): Promise<Response> {
       commands: [
         { command: 'recent', description: 'Last 10 downloads with fresh links' },
         { command: 'stats', description: 'Download stats' },
+        { command: 'nodes', description: 'Which download machines are online' },
         { command: 'id', description: 'Show your user and chat IDs' },
         { command: 'help', description: 'How to use the bot' },
       ],

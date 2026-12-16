@@ -19,13 +19,26 @@ export interface Env {
   LINK_TTL_DAYS?: string;
   MAX_ITEMS_PER_POST?: string;
   ALLOWED_CHAT_IDS?: string;
+  /** Where machine alerts go; defaults to the first ALLOWED_CHAT_IDS entry, then ALLOWED_USER_ID. */
+  ALERT_CHAT_ID?: string;
+  /** Tailscale machines to use: by tag (default tag:ytdlp) or by hostname list. */
+  TAILSCALE_TAG?: string;
+  TAILSCALE_HOSTS?: string;
+  /** How to reach a machine; {name} is its MagicDNS name. Default https://{name} (Tailscale Funnel). */
+  TAILSCALE_NODE_URL?: string;
 
   // Secrets
   TELEGRAM_BOT_TOKEN: string;
   ALLOWED_USER_ID?: string;
+  /** Comma-separated static yt-dlp services, e.g. a Render service. */
   YTDLP_API_URL?: string;
   YTDLP_API_KEY?: string;
   YTDLP_COOKIES?: string;
+  TAILSCALE_OAUTH_CLIENT_ID?: string;
+  TAILSCALE_OAUTH_CLIENT_SECRET?: string;
+  TAILSCALE_API_KEY?: string;
+  /** Tests point this at a mock Tailscale API. */
+  TAILSCALE_API_BASE?: string;
   COBALT_API_URL?: string;
   COBALT_API_KEY?: string;
   WEBHOOK_SECRET?: string;
@@ -71,6 +84,8 @@ export interface MediaItem {
   filename?: string;
   type: MediaKind;
   meta?: MediaMeta;
+  /** The yt-dlp machine that downloaded it. */
+  node?: string;
 }
 
 /** A row of the D1 `videos` table (migrations/0001_videos.sql). */
@@ -93,7 +108,21 @@ export interface VideoRow {
   media_index?: number;
   status: 'success' | 'failed';
   error_message?: string | null;
+  /** Which yt-dlp machine downloaded it (migrations/0002_nodes.sql). */
+  node?: string | null;
   created_at?: string;
+}
+
+/** A row of the D1 `nodes` table: the last known state of each yt-dlp machine. */
+export interface NodeRow {
+  name: string;
+  url: string;
+  status: 'up' | 'down';
+  detail: string | null;
+  fail_count: number;
+  last_ok_at: string | null;
+  changed_at: string;
+  checked_at: string;
 }
 
 /** A saved row: has an R2 object. */

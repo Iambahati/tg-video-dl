@@ -31,10 +31,11 @@ choice:
 | Option | Cost | Good | Not so good |
 |---|---|---|---|
 | **A. Your own computer or Raspberry Pi** (default) | free | Instagram and TikTok block home internet less often than data centres | The machine has to stay on |
-| **B. Render's free plan** | free | Nothing to keep running at home | Sleeps after 15 idle minutes, about a minute to wake; data-centre IP |
+| **B. Render's free plan** | free | Nothing to keep running at home | Data-centre IP; the Worker's 5-minute check keeps it from sleeping |
 | **C. Cloudflare Containers** | Workers Paid, $5/month | Everything on Cloudflare, starts on demand | Costs money; data-centre IP |
+| **D. Several machines on Tailscale** | free | Random pick among the ones online, failover, alerts when one drops | Each machine needs Tailscale and the service |
 
-A and B use the same settings: `EXTRACTORS = "ytdlp,cobalt"` (the default in `wrangler.toml`)
+A, B and D use the same service (`../extractor`). A and B use the same settings: `EXTRACTORS = "ytdlp,cobalt"` (the default in `wrangler.toml`)
 with the `YTDLP_API_URL` and `YTDLP_API_KEY` secrets pointing at your yt-dlp service. C is a
 switch, see "Option C" below. You can mix them: put the free service in `YTDLP_API_URL` as a
 fallback for the container, for example.
@@ -125,9 +126,59 @@ Check it from anywhere: `curl -s https://<your address>/health`.
    `YTDLP_API_URL`, and the `API_KEY` value from the service's Environment page into
    `YTDLP_API_KEY` (use that instead of the key you made above).
 
-The Worker wakes the service by calling `/health` and waits up to 90 seconds, so the first
-link after a quiet spell takes a minute. Render's free plan has a monthly allowance of
-instance hours and bandwidth; check its current limits on render.com.
+Render's free plan puts a service to sleep after 15 minutes without requests, and waking it
+takes about a minute. The Worker checks every machine's `/health` every 5 minutes (a cron
+trigger), which keeps it awake, so links don't wait for a cold start. Staying awake uses
+about 744 of the 750 free instance hours a month, so keep only one free service on the
+account. If it does fall asleep, the Worker wakes it and waits up to 90 seconds. Render's
+paid instances never sleep. Check Render's current limits on render.com.
+
+#### Option D: several of your machines on Tailscale
+
+Use any mix of your own computers; each link goes to a random one that's online and passes
+its requirements check, and if the download fails there, the next one tries. Every 5 minutes
+the Worker checks them all and posts to your Telegram channel when one goes down, comes back
+or joins. `/nodes` in the bot shows the same check right away.
+
+On each machine (Linux, macOS or Windows with WSL):
+
+```bash
+# Docker: cd extractor && cp .env.example .env && docker compose up -d --build
+# or without Docker (needs Python 3.10+, ffmpeg, and deno for YouTube):
+cd extractor
+pip install -r requirements.txt
+API_KEY=<the key from above> NODE_NAME=$(hostname) python3 server.py
+```
+
+Every machine uses the same key (`YTDLP_API_KEY`). Downloads go to `~/tmp/tg-video-dl` and are
+deleted once sent to R2 (`DOWNLOAD_DIR` changes the folder). `GET /health` with the key lists
+what the machine has: yt-dlp and ffmpeg versions, a JavaScript runtime, free disk space, and
+anything missing. A machine that's missing ffmpeg or has under 1 GB free (`MIN_FREE_MB`) gets
+no downloads.
+
+Then put it on Tailscale and switch on Funnel:
+
+```bash
+sudo tailscale up --advertise-tags=tag:ytdlp
+sudo tailscale funnel --bg 8080
+```
+
+In the Tailscale admin console:
+
+1. **Access controls**: let yourself own the tag, e.g. `"tagOwners": {"tag:ytdlp": ["autogroup:admin"]}`,
+   and allow Funnel for it (the `funnel` node attribute; the admin console offers to add it the
+   first time you run `tailscale funnel`).
+2. **Settings → OAuth clients**: create a client with only the **Devices: Core (read)** scope
+   (`devices:core:read`). Put its ID and secret in the `TAILSCALE_OAUTH_CLIENT_ID` and
+   `TAILSCALE_OAUTH_CLIENT_SECRET` secrets. The Worker only reads the device list with it.
+
+To use machines by name instead of by tag, set `TAILSCALE_HOSTS` (e.g. `laptop,desktop`).
+A Render service or any other fixed address can join the pool too: list it in `YTDLP_API_URL`,
+comma-separated.
+
+Alerts go to `ALERT_CHAT_ID`, else the first `ALLOWED_CHAT_IDS` entry, else to you. A machine
+counts as down after two failed checks in a row, so a short blip doesn't alert. Funnel is
+in beta and has bandwidth limits; a machine with a slow upload makes long videos slow.
 
 #### Optional: cobalt as a second extractor
 
@@ -156,7 +207,8 @@ Repository secrets it reads (Settings → Secrets and variables → Actions):
 | `ALLOWED_USER_ID` | yes | same as the Python bot |
 | `CLOUDFLARE_API_TOKEN` | yes | the token from step 2 |
 | `CLOUDFLARE_ACCOUNT_ID` | yes | from step 2 |
-| `YTDLP_API_URL`, `YTDLP_API_KEY` | yes, unless option C | your yt-dlp service, step 3 |
+| `YTDLP_API_URL`, `YTDLP_API_KEY` | yes, unless option C | your yt-dlp service, step 3 (with option D only the key is needed) |
+| `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | option D | reads which machines are online |
 | `COBALT_API_URL`, `COBALT_API_KEY` | optional | cobalt, step 3 |
 | `YTDLP_COOKIES` | optional, option C | `cookies.txt` text for sites that need a login |
 
@@ -177,7 +229,7 @@ npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put ALLOWED_USER_ID
 npx wrangler secret put YTDLP_API_URL
 npx wrangler secret put YTDLP_API_KEY
-# optional: COBALT_API_URL, COBALT_API_KEY
+# optional: COBALT_API_URL, COBALT_API_KEY, TAILSCALE_OAUTH_CLIENT_ID, TAILSCALE_OAUTH_CLIENT_SECRET
 curl -X POST -H "X-Setup-Key: <TELEGRAM_BOT_TOKEN>" https://tg-video-dl.<you>.workers.dev/setup-webhook
 ```
 
@@ -186,7 +238,7 @@ from your bot token, so the Worker ignores requests that don't come from Telegra
 
 ### 5. Use it
 
-Send the bot a link. Commands: `/recent` (last 10 with fresh links), `/stats`, `/id`, `/help`.
+Send the bot a link. Commands: `/recent` (last 10 with fresh links), `/stats`, `/nodes` (which yt-dlp machines are ready), `/id`, `/help`.
 Logs: `npx wrangler tail`. If you get "The yt-dlp service isn't answering", check that your
 machine (or Render service) is up: `curl https://<your address>/health`.
 
@@ -215,6 +267,10 @@ reachable through the Worker and checks a key derived from your bot token as wel
 | `MAX_FILESIZE_MB` | `500` | biggest file kept in R2 |
 | `LINK_TTL_DAYS` | `7` | how long Watch/Download links work |
 | `ALLOWED_CHAT_IDS` | empty | channel/group IDs whose posts are processed |
+| `ALERT_CHAT_ID` | empty | where machine alerts go (else the first `ALLOWED_CHAT_IDS` entry, else you) |
+| `TAILSCALE_TAG` | `tag:ytdlp` | option D: machines with this tag join the pool |
+| `TAILSCALE_HOSTS` | empty | option D: use these hostnames instead of the tag |
+| `TAILSCALE_NODE_URL` | `https://{name}` | option D: how to reach a machine (`{name}` is its MagicDNS name) |
 
 Optional secrets: `WEBHOOK_SECRET` and `LINK_SECRET` (otherwise derived from the bot token;
 rotating the bot token invalidates old links), `PUBLIC_BASE_URL` (if you put the Worker on a

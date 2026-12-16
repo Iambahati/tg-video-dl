@@ -1,5 +1,5 @@
-// End-to-end check against `wrangler dev` (local R2, D1 and Queues), with Telegram, cobalt and
-// the yt-dlp service replaced by a local mock. Run from worker/:
+// End-to-end check against `wrangler dev` (local R2, D1 and Queues), with Telegram, cobalt,
+// Tailscale and the yt-dlp machines replaced by a local mock. Run from worker/:
 //   node test/e2e/run.mjs              free setup (yt-dlp service + cobalt), no Docker needed
 //   node test/e2e/run.mjs --container  also runs the yt-dlp container locally (needs Docker);
 //                                      yt-dlp is stubbed inside it, so no internet is needed
@@ -30,6 +30,12 @@ const media = (size) => {
 const SMALL = media(2 * MB);
 const BIG = media(60 * MB);
 let ytdlpAwake = false;
+const ALERT_CHAT = -100777;
+// Tailscale machines: laptop (tag:ytdlp, can be switched off), desktop (online but no ffmpeg),
+// phone (tag:ytdlp, not connected) and tv (no tag, so never used).
+let laptopUp = false;
+const downloadsBy = { laptop: 0, render: 0 };
+const healthy = (node) => ({ ok: true, node, os: 'Linux', yt_dlp: '2026.12.01', ffmpeg: 'ffmpeg version 7.1', js_runtime: 'deno: deno 2.5', free_mb: 40960, missing: [], warnings: [] });
 
 const mock = createServer(async (req, res) => {
   const chunks = [];
@@ -69,7 +75,35 @@ const mock = createServer(async (req, res) => {
     return json({ status: 'error', error: { code: 'error.api.content.post.private' } });
   }
 
-  // The yt-dlp service from ../extractor, as run on your own machine (YTDLP_API_URL).
+  if (url.pathname === '/ts/api/v2/oauth/token') {
+    const form = new URLSearchParams(body.toString());
+    assert.equal(form.get('client_id'), 'ts-client');
+    assert.equal(form.get('client_secret'), 'ts-secret');
+    return json({ access_token: 'ts-token', token_type: 'Bearer', expires_in: 3600 });
+  }
+  if (url.pathname === '/ts/api/v2/tailnet/-/devices') {
+    assert.equal(req.headers.authorization, 'Bearer ts-token');
+    const dev = (hostname, tags, connectedToControl) => ({ name: `${hostname}.tail1234.ts.net`, hostname, tags, connectedToControl });
+    return json({ devices: [dev('laptop', ['tag:ytdlp'], true), dev('desktop', ['tag:ytdlp'], true), dev('phone', ['tag:ytdlp'], false), dev('tv', [], true)] });
+  }
+  // Machines reached over Tailscale Funnel (TAILSCALE_NODE_URL points them here).
+  if (url.pathname === '/node/laptop/health') {
+    if (!laptopUp) return req.socket.destroy(); // machine is off: connection drops
+    assert.equal(req.headers.authorization, 'Bearer home-key');
+    return json(healthy('laptop'));
+  }
+  if (url.pathname === '/node/desktop/health') return json({ ...healthy('desktop'), ok: false, ffmpeg: null, missing: ['ffmpeg'] });
+  if (url.pathname === '/node/laptop/download') {
+    const { url: link } = JSON.parse(body.toString());
+    downloadsBy.laptop++;
+    if (link.includes('/video/4')) {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': SMALL.length, 'x-filename': 'tiktok_4.mp4', 'x-node': 'laptop' });
+      return res.end(SMALL);
+    }
+    return json({ error: 'yt-dlp crashed' }, 500); // another machine may do better
+  }
+
+  // The yt-dlp service from ../extractor on a fixed address, like a free Render service (YTDLP_API_URL).
   // It "sleeps" at first, like a free host: one placeholder page before /health answers.
   if (url.pathname === '/ytdlp/health') {
     if (!ytdlpAwake) {
@@ -82,7 +116,8 @@ const mock = createServer(async (req, res) => {
   if (url.pathname === '/ytdlp/download') {
     assert.equal(req.headers.authorization, 'Bearer home-key');
     const { url: link } = JSON.parse(body.toString());
-    if (link.includes('/video/3')) {
+    if (link.includes('/video/3') || link.includes('/video/5')) {
+      downloadsBy.render++;
       res.writeHead(200, {
         'content-type': 'video/mp4',
         'content-length': SMALL.length,
@@ -143,13 +178,18 @@ writeFileSync(
     'PUBLIC_BASE_URL=https://tg-video-dl.example.workers.dev',
     `EXTRACTORS=${CONTAINER ? 'container,cobalt' : 'ytdlp,cobalt'}`,
     'CONTAINER_INSTANCE=lite',
+    'TAILSCALE_OAUTH_CLIENT_ID=ts-client',
+    'TAILSCALE_OAUTH_CLIENT_SECRET=ts-secret',
+    `TAILSCALE_API_BASE=http://127.0.0.1:${MOCK_PORT}/ts`,
+    `TAILSCALE_NODE_URL=http://127.0.0.1:${MOCK_PORT}/node/{hostname}/`,
+    `ALERT_CHAT_ID=${ALERT_CHAT}`,
   ].join('\n')
 );
 execFileSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'tg-video-dl', '--local', '--persist-to', persist, '-c', configPath], {
   stdio: 'ignore',
   env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' },
 });
-const dev = spawn('npx', ['wrangler', 'dev', '-c', configPath, '--port', String(WORKER_PORT), '--persist-to', persist, '--ip', '127.0.0.1'], {
+const dev = spawn('npx', ['wrangler', 'dev', '-c', configPath, '--test-scheduled', '--port', String(WORKER_PORT), '--persist-to', persist, '--ip', '127.0.0.1'], {
   env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' },
   stdio: ['ignore', 'pipe', 'pipe'],
   detached: true, // own process group, so the whole wrangler/workerd tree can be stopped
@@ -246,6 +286,71 @@ try {
       const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'), 60000);
       assert.ok(v.params.bytes > 2 * MB, 'upload body should contain the 2 MB file from the yt-dlp service');
       assert.ok(ytdlpAwake, 'woke the service with /health first');
+      assert.equal(downloadsBy.render, 1, 'no Tailscale machine was ready, so the fixed service did it');
+      assert.equal(downloadsBy.laptop, 0);
+    });
+
+    await check('Tailscale: a link goes to an online machine that passes its check', async () => {
+      laptopUp = true;
+      const n = calls.length;
+      await send({ text: 'https://www.tiktok.com/@u/video/4' });
+      await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'), 60000);
+      assert.equal(downloadsBy.laptop, 1);
+    });
+
+    await check('Tailscale: when a machine fails the download, the next machine takes it', async () => {
+      ytdlpAwake = false; // the fixed service is asleep again, so the laptop is tried first
+      const n = calls.length;
+      await send({ text: 'https://www.tiktok.com/@u/video/5' });
+      await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'), 60000);
+      assert.equal(downloadsBy.laptop, 2, 'laptop tried first');
+      assert.equal(downloadsBy.render, 2, 'then the fixed service');
+    });
+
+    await check('D1 records which machine downloaded each file', async () => {
+      const out = execFileSync('npx', ['wrangler', 'd1', 'execute', 'tg-video-dl', '--local', '--persist-to', persist, '-c', configPath, '--json',
+        '--command', "SELECT source_url, node FROM videos WHERE status = 'success' ORDER BY id"], { encoding: 'utf8', env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' } });
+      const rows = JSON.parse(out)[0].results;
+      const node = (id) => rows.find((r) => r.source_url.endsWith(`/video/${id}`))?.node;
+      assert.equal(node(3), '127.0.0.1:9911');
+      assert.equal(node(4), 'laptop');
+      assert.equal(node(5), '127.0.0.1:9911');
+    });
+
+    const cron = async () => {
+      const n = calls.length;
+      const r = await fetch(`${base}/__scheduled?cron=*/5+*+*+*+*`);
+      assert.equal(r.status, 200);
+      await sleep(300);
+      return callsSince(n).filter((c) => c.method === 'sendMessage' && Number(c.params.chat_id) === ALERT_CHAT).map((c) => c.params.text).join('\n');
+    };
+    await check('monitor: alerts the channel once per change, after two failed checks', async () => {
+      let a = await cron();
+      assert.match(a, /laptop joined the download pool/);
+      assert.match(a, /127\.0\.0\.1:9911 joined/);
+      assert.doesNotMatch(a, /desktop|phone/, 'one failed check is not enough to alert');
+      a = await cron();
+      assert.match(a, /desktop is down: missing ffmpeg/);
+      assert.match(a, /phone is down: not connected to Tailscale/);
+      a = await cron();
+      assert.equal(a, '', 'no repeat alerts');
+      laptopUp = false;
+      a = await cron();
+      assert.equal(a, '');
+      a = await cron();
+      assert.match(a, /laptop is down: unreachable/);
+      laptopUp = true;
+      a = await cron();
+      assert.match(a, /laptop is back online/);
+    });
+
+    await check('/nodes shows which machines are ready', async () => {
+      const n = calls.length;
+      await send({ text: '/nodes' });
+      const m = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /machines ready/.test(c.params.text)));
+      assert.match(m.params.text, /^2 of 4 yt-dlp machines ready/);
+      assert.match(m.params.text, /✅ laptop: yt-dlp 2026\.12\.01, ffmpeg, deno, 40\.0 GB free/);
+      assert.match(m.params.text, /❌ desktop: missing ffmpeg/);
     });
 
     await check('small tweet video: saved to R2, uploaded with sendVideo, buttons attached', async () => {
@@ -314,7 +419,7 @@ try {
       const n = calls.length;
       await send({ text: '/stats' });
       const s = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /Downloaded:/.test(c.params.text)));
-      assert.match(s.params.text, /Downloaded: 5 \(failed: 1\)/);
+      assert.match(s.params.text, /Downloaded: 7 \(failed: 1\)/);
       const n2 = calls.length;
       await send({ text: '/recent' });
       const r = await waitFor(async () => callsSince(n2).find((c) => c.method === 'sendMessage' && c.params.parse_mode === 'HTML'));

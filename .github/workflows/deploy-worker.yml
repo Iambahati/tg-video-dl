@@ -44,6 +44,9 @@ jobs:
           docker run -d --name ytdlp-check -e API_KEY=check -p 8080:8080 tg-video-dl-extractor
           for i in $(seq 1 30); do curl -fsS localhost:8080/health && break; sleep 1; done
           curl -fsS localhost:8080/health
+          # With the key, /health lists the requirements; the image must have them all.
+          curl -fsS -H 'Authorization: Bearer check' localhost:8080/health \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d); assert d["ok"] and d["ffmpeg"] and d["js_runtime"], d'
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/download)" = 401
           docker rm -f ytdlp-check
       - name: Check yt-dlp, ffmpeg and deno inside the image
@@ -94,9 +97,11 @@ jobs:
           COBALT_API_KEY: ${{ secrets.COBALT_API_KEY }}
           YTDLP_API_URL: ${{ secrets.YTDLP_API_URL }}
           YTDLP_API_KEY: ${{ secrets.YTDLP_API_KEY }}
+          TAILSCALE_OAUTH_CLIENT_ID: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          TAILSCALE_OAUTH_CLIENT_SECRET: ${{ secrets.TAILSCALE_OAUTH_CLIENT_SECRET }}
         run: |
           node -e '
-            const names = ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID","YTDLP_COOKIES","COBALT_API_URL","COBALT_API_KEY","YTDLP_API_URL","YTDLP_API_KEY"];
+            const names = ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID","YTDLP_COOKIES","COBALT_API_URL","COBALT_API_KEY","YTDLP_API_URL","YTDLP_API_KEY","TAILSCALE_OAUTH_CLIENT_ID","TAILSCALE_OAUTH_CLIENT_SECRET"];
             const out = {};
             for (const n of names) if (process.env[n]) out[n] = process.env[n];
             for (const n of ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID"]) if (!out[n]) { console.error(`Missing GitHub secret ${n}`); process.exit(1); }

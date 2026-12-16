@@ -23,6 +23,7 @@ export async function insertVideo(db: D1Database, row: VideoRow): Promise<number
     'media_index',
     'status',
     'error_message',
+    'node',
     'created_at',
   ];
   const values = cols.map((c) => (c === 'created_at' ? now() : row[c] ?? (c === 'media_index' ? 0 : null)));

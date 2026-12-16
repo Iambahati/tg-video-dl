@@ -52,6 +52,7 @@ export async function processJob(job: Job, env: Env): Promise<JobResult> {
           source: job.sourceUrl,
           platform: link.platform,
           via,
+          ...(item.node ? { node: item.node } : {}),
           chat: String(chatId),
           ...(meta.title ? { title: meta.title.slice(0, 200) } : {}),
         },
@@ -72,6 +73,7 @@ export async function processJob(job: Job, env: Env): Promise<JobResult> {
         content_type: contentType,
         media_index: i,
         status: 'success',
+        node: item.node || null,
       };
       row.id = await insertVideo(env.DB, row);
       rows.push(row);
