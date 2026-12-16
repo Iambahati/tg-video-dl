@@ -46,14 +46,6 @@ jobs:
           tags: tg-video-dl-extractor
           cache-from: type=gha,scope=extractor
           cache-to: type=gha,mode=max,scope=extractor
-      - name: Size of the previous single-stage image, for comparison (temporary)
-        run: |
-          git fetch -q --depth=1 origin 2a90160219cf06ac9981e3d3730c27ec2baf4710
-          git show 2a90160219cf06ac9981e3d3730c27ec2baf4710:extractor/Dockerfile > /tmp/old.Dockerfile
-          start=$(date +%s)
-          docker build -q -f /tmp/old.Dockerfile -t old-extractor ../extractor
-          echo "Old image built in $(( $(date +%s) - start )) s"
-          docker image ls old-extractor --format 'Old image size: {{.Size}}'
       - name: Check the yt-dlp service starts and answers /health
         run: |
           docker run -d --name ytdlp-check -e API_KEY=check -p 8080:8080 tg-video-dl-extractor
@@ -69,6 +61,7 @@ jobs:
         run: |
           docker run --rm --entrypoint sh tg-video-dl-extractor -c 'python -c "import yt_dlp; print(yt_dlp.version.__version__)" && ffmpeg -version | head -1 && ffprobe -version | head -1 && deno --version | head -1'
           docker image ls tg-video-dl-extractor --format 'Image size: {{.Size}}'
+          docker history tg-video-dl-extractor --format '{{.Size}}\t{{.CreatedBy}}' | cut -c1-110
       - name: Download and join real stream layouts with yt-dlp and the image's ffmpeg
         run: docker run --rm -e YTDLP_AUTO_UPDATE=0 -v "$GITHUB_WORKSPACE/extractor/tests:/tests:ro" --entrypoint sh tg-video-dl-extractor /tests/formats.sh
 
