@@ -61,20 +61,22 @@ export function tg(env: Env) {
       ),
     deleteMessage: (chat_id: number, message_id: number) => call<boolean>('deleteMessage', { chat_id, message_id }).catch(() => null),
     sendChatAction: (chat_id: number, action: string) => call<boolean>('sendChatAction', { chat_id, action }).catch(() => null),
-    /** kind: video | photo | document | audio. media: file_id string or { blob, filename }. */
+    /** kind: video | photo | document | audio | animation. media: file_id string or { blob, filename }. */
     sendMedia(kind: MediaKind, chat_id: number, media: string | UploadFile, extra: Params = {}) {
-      const method = { video: 'sendVideo', photo: 'sendPhoto', audio: 'sendAudio', document: 'sendDocument' }[kind];
+      const method = { video: 'sendVideo', photo: 'sendPhoto', audio: 'sendAudio', animation: 'sendAnimation', document: 'sendDocument' }[kind];
       const field = kind;
       const params: Params = { chat_id, ...extra };
       if (kind === 'video') params.supports_streaming = true;
       if (typeof media === 'string') return call(method, { ...params, [field]: media });
       return call(method, params, { [field]: media });
     },
+    answerCallbackQuery: (callback_query_id: string, text?: string) =>
+      call<boolean>('answerCallbackQuery', { callback_query_id, ...(text ? { text } : {}) }).catch(() => null),
     setWebhook: (url: string, secret_token: string) =>
       call<boolean>('setWebhook', {
         url,
         secret_token,
-        allowed_updates: ['message', 'channel_post'],
+        allowed_updates: ['message', 'channel_post', 'callback_query'],
         drop_pending_updates: false,
       }),
   };

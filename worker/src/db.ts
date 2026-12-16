@@ -24,6 +24,7 @@ export async function insertVideo(db: D1Database, row: VideoRow): Promise<number
     'status',
     'error_message',
     'node',
+    'variant',
     'created_at',
   ];
   const values = cols.map((c) => (c === 'created_at' ? now() : row[c] ?? (c === 'media_index' ? 0 : null)));
@@ -39,13 +40,15 @@ export async function setFileId(db: D1Database, id: number, fileId: string): Pro
 }
 
 /** Successful saves of the same post, oldest first per media item. */
-export async function findSaved(db: D1Database, normalizedUrl: string): Promise<SavedRow[]> {
+/** Saved copies made with these settings. Files saved before /settings existed count as the defaults. */
+export async function findSaved(db: D1Database, normalizedUrl: string, variant: string, isDefault = false): Promise<SavedRow[]> {
   const { results } = await db
     .prepare(
-      `SELECT * FROM videos WHERE normalized_url = ? AND status = 'success' AND r2_key IS NOT NULL
+      `SELECT * FROM videos WHERE normalized_url = ? AND (variant = ? OR (? AND variant IS NULL))
+       AND status = 'success' AND r2_key IS NOT NULL
        ORDER BY created_at DESC, media_index ASC`
     )
-    .bind(normalizedUrl)
+    .bind(normalizedUrl, variant, isDefault ? 1 : 0)
     .all<SavedRow>();
   if (!results.length) return [];
   // Keep only the newest save of each media item.

@@ -1,6 +1,8 @@
 // Shared types: the Worker's bindings and secrets, queue jobs, D1 rows and the parts of
 // Telegram's Bot API this bot reads.
 
+import type { Prefs } from './prefs.ts';
+
 import type { YtdlpContainer } from './container.ts';
 
 export interface Env {
@@ -71,9 +73,11 @@ export interface Job {
   link: Link;
   sourceUrl: string;
   baseUrl: string;
+  /** The chat's settings when the link was sent (src/prefs.ts); older jobs have none. */
+  prefs?: Prefs;
 }
 
-export type MediaKind = 'video' | 'photo' | 'audio' | 'document';
+export type MediaKind = 'video' | 'photo' | 'audio' | 'animation' | 'document';
 
 export interface MediaMeta {
   title?: string | null;
@@ -82,6 +86,10 @@ export interface MediaMeta {
   width?: number | null;
   height?: number | null;
   uploadDate?: string | null;
+  /** For file names: the post's ID, the site and the video codec. */
+  id?: string | null;
+  service?: string | null;
+  vcodec?: string | null;
 }
 
 /** One file to save: either a URL to fetch or a response that is already streaming. */
@@ -89,6 +97,8 @@ export interface MediaItem {
   url?: string;
   response?: Response;
   filename?: string;
+  /** filename is already in the chat's filename style (cobalt names its files itself). */
+  named?: boolean;
   type: MediaKind;
   meta?: MediaMeta;
   /** The yt-dlp machine that downloaded it. */
@@ -117,6 +127,8 @@ export interface VideoRow {
   error_message?: string | null;
   /** Which yt-dlp machine downloaded it (migrations/0002_nodes.sql). */
   node?: string | null;
+  /** Which settings made this file (prefs.ts variantOf; migrations/0003_settings.sql). */
+  variant?: string | null;
   created_at?: string;
 }
 
@@ -168,4 +180,13 @@ export interface TgUpdate {
   update_id: number;
   message?: TgMessage;
   channel_post?: TgMessage;
+  callback_query?: TgCallbackQuery;
+}
+
+/** A press of an inline keyboard button (the /settings menu). */
+export interface TgCallbackQuery {
+  id: string;
+  from: { id: number };
+  message?: TgMessage;
+  data?: string;
 }

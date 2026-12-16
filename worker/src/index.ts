@@ -12,6 +12,8 @@ import { processJob } from './job.ts';
 import { signedUrl, verifySigned } from './links.ts';
 import { monitorNodes, nodesText } from './monitor.ts';
 import { PLATFORM_LABELS, extractLinks } from './platforms.ts';
+import { contentDisposition, loadPrefs, type Prefs } from './prefs.ts';
+import { handleSettingsCallback, mainKeyboard, settingsText } from './settings.ts';
 import { fmtBytes } from './storage.ts';
 import { tg } from './telegram.ts';
 import type { Env, Job, TgMessage, TgUpdate } from './types.ts';
@@ -76,6 +78,13 @@ async function webhook(request: Request, env: Env, ctx: ExecutionContext): Promi
   }
   const msg = update.message || update.channel_post;
   // Always answer 200, otherwise Telegram keeps re-sending the same update.
+  if (update.callback_query) {
+    try {
+      await handleSettingsCallback(update.callback_query, env);
+    } catch (err) {
+      console.error('settings tap failed', err instanceof Error ? err.stack : err);
+    }
+  }
   if (msg) {
     try {
       await handleMessage(msg, env, ctx, publicBase(request, env));
@@ -112,14 +121,23 @@ async function handleMessage(msg: TgMessage, env: Env, ctx: ExecutionContext, ba
   if (command === 'stats') return bot.sendMessage(chatId, await statsText(env, msg));
   if (command === 'recent') return sendRecent(env, msg, baseUrl);
   if (command === 'nodes') return bot.sendMessage(chatId, await nodesText(env));
+  if (command === 'settings') {
+    const prefs = await loadPrefs(env, chatId);
+    return bot.sendMessage(chatId, settingsText(prefs), { reply_markup: mainKeyboard(prefs) });
+  }
+  // /audio <link> and /mute <link> change the mode for this message only.
+  const modeOverride: Prefs['mode'] | null = command === 'audio' ? 'audio' : command === 'mute' ? 'mute' : command === 'video' ? 'auto' : null;
 
   const links = extractLinks(msg);
   if (!links.length) {
-    if (msg.chat.type === 'private') await bot.sendMessage(chatId, `Send me a link to a post.\n\n${supportedLine()}`);
+    if (msg.chat.type === 'private')
+      await bot.sendMessage(chatId, `${modeOverride ? `Put the link after /${command}. ` : ''}Send me a link to a post.\n\n${supportedLine()}`);
     return;
   }
 
   const { maxLinksPerMessage } = limits(env);
+  const saved = await loadPrefs(env, chatId);
+  const prefs = modeOverride ? { ...saved, mode: modeOverride } : saved;
   for (const link of links.slice(0, maxLinksPerMessage)) {
     const status = await bot.sendMessage(chatId, `⏳ Queued: ${link.label}`, {
       reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
@@ -132,6 +150,7 @@ async function handleMessage(msg: TgMessage, env: Env, ctx: ExecutionContext, ba
       link,
       sourceUrl: link.url,
       baseUrl,
+      prefs,
     };
     if (env.JOBS) await env.JOBS.send(job);
     else ctx.waitUntil(processJob(job, env)); // no queue bound: run in the background (fine for short clips)
@@ -150,7 +169,7 @@ function helpText(): string {
     "Paste a link and I'll save the video to R2 and send it back here.\n\n" +
     `${supportedLine()}\n\n` +
     'Files up to 50 MB arrive as Telegram videos. Bigger ones come as Watch / Download links to your R2 copy.\n\n' +
-    'Commands:\n/stats - your download stats\n/recent - last 10 downloads, with fresh links\n/nodes - which download machines are online\n/id - show your user and chat IDs'
+    'Commands:\n/settings - quality, codec, audio format, subtitles, file names and more\n/audio <link> - save only the sound\n/mute <link> - save the video without sound\n/stats - your download stats\n/recent - last 10 downloads, with fresh links\n/nodes - which download machines are online\n/id - show your user and chat IDs'
   );
 }
 
@@ -205,8 +224,8 @@ async function serveFile(request: Request, env: Env): Promise<Response> {
   headers.set('etag', obj.httpEtag);
   headers.set('accept-ranges', 'bytes');
   headers.set('cache-control', 'private, max-age=3600');
-  const name = key.split('/').pop();
-  headers.set('content-disposition', `${url.searchParams.get('dl') ? 'attachment' : 'inline'}; filename="${name}"`);
+  const name = obj.customMetadata?.filename || key.split('/').pop() || 'file';
+  headers.set('content-disposition', contentDisposition(url.searchParams.get('dl') ? 'attachment' : 'inline', name));
 
   if (isHead) {
     headers.set('content-length', String(obj.size));
@@ -245,6 +264,9 @@ async function setupWebhook(request: Request, env: Env): Promise<Response> {
   await tg(env)
     .call('setMyCommands', {
       commands: [
+        { command: 'settings', description: 'Quality, codec, audio, subtitles, file names' },
+        { command: 'audio', description: 'Save only the sound of a link' },
+        { command: 'mute', description: 'Save a video without sound' },
         { command: 'recent', description: 'Last 10 downloads with fresh links' },
         { command: 'stats', description: 'Download stats' },
         { command: 'nodes', description: 'Which download machines are online' },

@@ -64,6 +64,8 @@ jobs:
           docker history tg-video-dl-extractor --format '{{.Size}}\t{{.CreatedBy}}' | cut -c1-110
       - name: Download and join real stream layouts with yt-dlp and the image's ffmpeg
         run: docker run --rm -e YTDLP_AUTO_UPDATE=0 -v "$GITHUB_WORKSPACE/extractor/tests:/tests:ro" --entrypoint sh tg-video-dl-extractor /tests/formats.sh
+      - name: Check that the /settings choices reach yt-dlp and ffmpeg inside the image
+        run: docker run --rm -e YTDLP_AUTO_UPDATE=0 -e SERVER_DIR=/app -e PYTHONDONTWRITEBYTECODE=1 -v "$GITHUB_WORKSPACE/extractor/tests:/tests:ro" --entrypoint python tg-video-dl-extractor -m unittest discover -s /tests -v
 
   deploy:
     needs: test

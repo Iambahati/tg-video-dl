@@ -13,6 +13,12 @@ const EXT_BY_TYPE: Record<string, string> = {
   'image/webp': 'webp',
   'audio/mpeg': 'mp3',
   'audio/mp4': 'm4a',
+  'image/gif': 'gif',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'opus',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'video/x-matroska': 'mkv',
 };
 
 export async function sha256Hex(s: string): Promise<string> {
@@ -28,7 +34,7 @@ export function pickExtension(filename: string | null | undefined, contentType: 
 }
 
 export function contentTypeFor(ext: string, fallback: string | null | undefined): string {
-  const map: Record<string, string> = { mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', mp3: 'audio/mpeg', m4a: 'audio/mp4' };
+  const map: Record<string, string> = { mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', mp3: 'audio/mpeg', m4a: 'audio/mp4', gif: 'image/gif', ogg: 'audio/ogg', opus: 'audio/ogg', wav: 'audio/wav', mkv: 'video/x-matroska' };
   const ct = (fallback || '').split(';')[0].trim();
   if (ct && ct !== 'application/octet-stream') return ct;
   return map[ext] || 'application/octet-stream';
@@ -42,6 +48,7 @@ export function objectKey({
   index,
   count,
   ext,
+  variant,
   now = new Date(),
 }: {
   platform: string;
@@ -50,11 +57,13 @@ export function objectKey({
   index: number;
   count: number;
   ext: string;
+  /** Set when the file was made with non-default settings, so copies don't overwrite each other. */
+  variant?: string;
   now?: Date;
 }): string {
   const month = now.toISOString().slice(0, 7);
   const base = (postId || hash.slice(0, 16)).replace(/[^A-Za-z0-9_-]/g, '');
-  const suffix = count > 1 ? `-${index + 1}` : '';
+  const suffix = (count > 1 ? `-${index + 1}` : '') + (variant ? `-${variant.slice(0, 8)}` : '');
   return `media/${platform}/${month}/${base}${suffix}.${ext}`;
 }
 

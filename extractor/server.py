@@ -5,10 +5,14 @@ GET /health
   which requirements are present (yt-dlp, ffmpeg, a JavaScript runtime, free disk space in
   DOWNLOAD_DIR), so the Worker only picks machines that can actually download.
 
-POST /download  {"url": "...", "maxHeight": 1080}
+POST /download  {"url": "...", "maxHeight": 1080, "options": {...}}
   Authorization: Bearer <API_KEY>
+  options are the chat's /settings (mode auto|audio|mute, codec, container, h265, gif,
+  audioFormat, audioBitrate, betterAudio, dubLang, tiktokFullAudio, subtitles, metadata);
+  see read_options(). Without them it saves the best H.264 MP4 up to maxHeight.
 -> 200 with the file as the body, plus X-Filename / X-Title / X-Uploader / X-Duration /
-   X-Width / X-Height / X-Upload-Date headers (URL-encoded). Errors are JSON {"error": "..."}.
+   X-Width / X-Height / X-Upload-Date / X-Id / X-Extractor / X-Vcodec headers (URL-encoded).
+   Errors are JSON {"error": "..."}.
 
 Same yt-dlp approach as ../downloader.py, but streamed back over HTTP instead of uploaded
 to Telegram. Files are downloaded into DOWNLOAD_DIR (default ~/tmp/tg-video-dl), streamed to
@@ -111,20 +115,122 @@ def allowed(url: str) -> bool:
     return p.scheme in ("http", "https") and host in ALLOWED_DOMAINS
 
 
-def download(url: str, max_height: int, workdir: str) -> dict:
+# ---- settings (the same ones as cobalt's settings pages, sent by the Worker's /settings) ----
+
+YOUTUBE_HOSTS = {"youtube.com", "youtu.be", "m.youtube.com"}
+VIDEO_CODECS = {"h264": "^(avc|h264)", "av1": "^av0?1", "vp9": "^vp0?9"}
+HEVC = "^(hev|hvc|h265|bytevc1)"
+AUDIO_CODECS = {"best": "best", "mp3": "mp3", "ogg": "vorbis", "wav": "wav", "opus": "opus"}
+BITRATES = {"320", "256", "128", "96", "64", "8"}
+
+
+def _pick(o: dict, key: str, allowed, default):
+    v = o.get(key, default)
+    return v if v in allowed else default
+
+
+def read_options(raw) -> dict:
+    """Validates the Worker's settings; anything unknown falls back to the default."""
+    o = raw if isinstance(raw, dict) else {}
+    lang = lambda v: v if isinstance(v, str) and len(v) <= 8 and v.replace("-", "").isalnum() else ""  # noqa: E731
+    return {
+        "mode": _pick(o, "mode", {"auto", "audio", "mute"}, "auto"),
+        "codec": _pick(o, "codec", set(VIDEO_CODECS), "h264"),
+        "container": _pick(o, "container", {"auto", "mp4", "webm", "mkv"}, "auto"),
+        "h265": o.get("h265") is True,
+        "gif": o.get("gif", True) is not False,
+        "audioFormat": _pick(o, "audioFormat", set(AUDIO_CODECS), "mp3"),
+        "audioBitrate": _pick(o, "audioBitrate", BITRATES, "128"),
+        "betterAudio": o.get("betterAudio") is True,
+        "dubLang": lang(o.get("dubLang")),
+        "tiktokFullAudio": o.get("tiktokFullAudio") is True,
+        "subtitles": lang(o.get("subtitles")),
+        "metadata": o.get("metadata", True) is not False,
+    }
+
+
+def build_ydl_opts(url: str, max_height: int, o: dict, workdir: str) -> dict:
+    """yt-dlp options for these settings. Each choice falls back to the next best, like cobalt."""
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    youtube = host in YOUTUBE_HOSTS
+    tiktok = "tiktok.com" in host
+    mode = o["mode"]
+
+    # "?" keeps formats whose codec isn't known (Twitter's), so only known HEVC is skipped.
+    no_hevc = "" if o["h265"] else f"[vcodec!~=?'{HEVC}']"
+    prefer = f"[vcodec~='{VIDEO_CODECS[o['codec']]}']" if youtube else ""
+    # Telegram plays H.264 with AAC in MP4, so prefer AAC unless YouTube is set to av1/vp9/webm.
+    m4a = not youtube or (o["codec"] == "h264" and o["container"] in ("auto", "mp4"))
+    base = ["ba[ext=m4a]", "ba"] if m4a else ["ba"]
+    lang = f"[language^={o['dubLang']}]" if o["dubLang"] and youtube else ""
+    audios = [a.replace("ba", f"ba{lang}", 1) for a in base] + base if lang else base
+
+    if mode == "audio":
+        fmt = "/".join((["audio"] if tiktok and o["tiktokFullAudio"] else []) + audios + ["b"])
+    elif mode == "mute":
+        fmt = "/".join(dict.fromkeys([f"bv{prefer}{no_hevc}", f"bv{no_hevc}", "bv", f"b{no_hevc}", "b"]))
+    else:
+        videos = list(dict.fromkeys([f"bv*{prefer}{no_hevc}", f"bv*{no_hevc}", "bv*"]))
+        fmt = "/".join([f"{v}+{a}" for v in videos for a in audios] + [f"b{no_hevc}", "b"])
+
+    if youtube and o["container"] != "auto":
+        container = "mkv" if o["container"] == "mkv" else f"{o['container']}/mkv"
+    elif youtube and o["codec"] != "h264":
+        container = "webm/mkv"
+    else:
+        container = "mp4/mkv"
+
     opts = {
         "outtmpl": os.path.join(workdir, "%(id)s.%(ext)s"),
-        # Prefer H.264 MP4 so Telegram can play it inline, capped at max_height.
-        "format": (
-            f"bv*[height<={max_height}][vcodec^=avc]+ba[ext=m4a]/"
-            f"b[height<={max_height}][ext=mp4]/bv*[height<={max_height}]+ba/b"
-        ),
-        "merge_output_format": "mp4",
+        "format": fmt,
+        # Highest quality up to max_height; if there's none that small, the next best.
+        "format_sort": [f"res:{max_height}"] + (["abr"] if mode == "audio" and o["betterAudio"] else []),
+        "merge_output_format": container,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "max_filesize": MAX_BYTES,
+        "postprocessors": [],
     }
+    if mode == "audio":
+        codec = AUDIO_CODECS[o["audioFormat"]]
+        opts["postprocessors"].append({"key": "FFmpegExtractAudio", "preferredcodec": codec})
+        # yt-dlp reads small numbers as VBR levels, so the bitrate goes straight to ffmpeg.
+        if codec not in ("best", "wav"):
+            args = ["-b:a", f"{o['audioBitrate']}k"]
+            if int(o["audioBitrate"]) < 32:
+                # Full-rate mp3 can't go below 32 kb/s, so very low bitrates need a lower sample rate.
+                args += ["-ar", "16000"]
+            opts["postprocessor_args"] = {"extractaudio+ffmpeg": args}
+    elif o["subtitles"]:
+        opts.update({"writesubtitles": True, "subtitleslangs": [o["subtitles"], f"{o['subtitles']}-.*"]})
+        opts["postprocessors"].append({"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False})
+    if o["metadata"]:
+        opts["postprocessors"].append({"key": "FFmpegMetadata", "add_metadata": True})
+    return opts
+
+
+def _ffmpeg(*args: str) -> None:
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True, timeout=600)
+
+
+def _has_audio(path: str) -> bool:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+                          "-of", "csv=p=0", path], capture_output=True, text=True, timeout=60)
+    return bool(out.stdout.strip())
+
+
+def is_twitter_gif(info: dict) -> bool:
+    """Twitter/X serves GIFs as silent looping MP4s from /tweet_video/."""
+    if not str(info.get("extractor_key", "")).lower().startswith("twitter"):
+        return False
+    urls = [f.get("url") or "" for f in info.get("requested_formats") or [info]]
+    return any("/tweet_video/" in u for u in urls)
+
+
+def download(url: str, max_height: int, workdir: str, options=None) -> dict:
+    o = read_options(options)
+    opts = build_ydl_opts(url, max_height, o, workdir)
     if COOKIES_FILE and os.path.exists(COOKIES_FILE):
         opts["cookiefile"] = COOKIES_FILE
     # YouTube needs a JavaScript runtime; use whichever is installed (the image has Deno).
@@ -136,7 +242,21 @@ def download(url: str, max_height: int, workdir: str) -> dict:
             path = info["requested_downloads"][0]["filepath"]
     if not os.path.exists(path):
         raise RuntimeError("yt-dlp reported success but the file is missing")
+
+    if o["mode"] == "mute" and _has_audio(path):
+        out = os.path.join(workdir, f"muted-{os.path.basename(path)}")
+        _ffmpeg("-i", path, "-map", "0:v", "-c", "copy", out)
+        path = out
+    elif o["mode"] == "auto" and o["gif"] and is_twitter_gif(info):
+        path = to_gif(path)
     return {"path": path, "info": info}
+
+
+def to_gif(path: str) -> str:
+    """A real GIF with its own colour palette, looping forever, as cobalt makes them."""
+    out = os.path.splitext(path)[0] + ".gif"
+    _ffmpeg("-i", path, "-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse", "-loop", "0", out)
+    return out
 
 
 def _version(cmd: list[str]) -> str | None:
@@ -234,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
             _active += 1
         try:
             try:
-                result = download(url, max_height, workdir)
+                result = download(url, max_height, workdir, req.get("options"))
             except yt_dlp.utils.DownloadError as e:
                 msg = str(e).replace("ERROR: ", "")[:300]
                 return self._json(422, {"error": msg})
@@ -251,6 +371,9 @@ class Handler(BaseHTTPRequestHandler):
                 "X-Width": info.get("width"),
                 "X-Height": info.get("height"),
                 "X-Upload-Date": info.get("upload_date"),
+                "X-Id": info.get("id"),
+                "X-Extractor": str(info.get("extractor_key") or "").lower(),
+                "X-Vcodec": None if info.get("vcodec") in (None, "none") else info.get("vcodec"),
                 "X-Node": NODE_NAME,
             }
             self.send_response(200)

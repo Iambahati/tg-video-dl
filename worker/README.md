@@ -267,7 +267,38 @@ from your bot token, so the Worker ignores requests that don't come from Telegra
 
 ### 5. Use it
 
-Send the bot a link. Commands: `/recent` (last 10 with fresh links), `/stats`, `/nodes` (which yt-dlp machines are ready), `/id`, `/help`.
+Send the bot a link. Commands: `/settings`, `/audio <link>` (just the sound), `/mute <link>`
+(video without sound), `/recent` (last 10 with fresh links), `/stats`, `/nodes` (which yt-dlp
+machines are ready), `/id`, `/help`.
+
+#### /settings
+
+The bot has cobalt's download settings as a menu of buttons, saved in D1 (one set per chat; a
+channel uses yours until it has its own). The defaults match cobalt's usual ones:
+
+| Setting | Choices | Default |
+|---|---|---|
+| Mode | auto, audio only, mute | auto |
+| Quality | max, 2160 … 144 | `VIDEO_QUALITY` (1080) |
+| YouTube codec | h264 + aac, av1 + opus, vp9 + opus | h264 |
+| YouTube container | auto, mp4, webm, mkv | auto |
+| Allow H.265 | off, on (TikTok sends it; older phones can't play it) | off |
+| Twitter GIFs | turn looping videos into real GIFs | on |
+| Audio format | best, mp3, ogg, wav, opus | mp3 |
+| Bitrate | 320, 256, 128, 96, 64, 8 kb/s | 128 |
+| Better YouTube audio | prefer the highest-bitrate track | off |
+| Dub language | original, or a language YouTube has a dub in | original |
+| TikTok original sound | the full song instead of the clip's audio | off |
+| Subtitles | none, or a language to embed | none |
+| File metadata | title and author written into the file | on |
+| File names | classic, basic, pretty, nerdy (cobalt's styles) | basic |
+| Send as | auto (video/audio/photo), always a file, links only | auto |
+
+The yt-dlp service applies them with yt-dlp and ffmpeg; with `COBALT = "on"` the same choices
+go to cobalt too. A file is saved once per set of settings that changes it, so switching to
+720p downloads a new copy, and switching back sends the first one again. cobalt's "ask",
+"share" and "copy" saving methods don't apply in Telegram; "Send as" covers the same need.
+Files saved before /settings existed count as saved with the defaults.
 Logs: `npx wrangler tail`. If you get "The yt-dlp service isn't answering", check that your
 machine (or Render service) is up: `curl https://<your address>/health`.
 
@@ -294,7 +325,7 @@ reachable through the Worker and checks a key derived from your bot token as wel
 | `FFMPEG` | `off` | `on` adds your Tailscale machines to the yt-dlp pool (repository variable `FFMPEG` overrides it) |
 | `COBALT` | `off` | `on` uses your cobalt instance as a backup (repository variable `COBALT` overrides it) |
 | `CONTAINER_INSTANCE` | `basic` | option C only: `lite`, `basic`, `standard-1` … |
-| `VIDEO_QUALITY` | `1080` | max height |
+| `VIDEO_QUALITY` | `1080` | default quality in /settings |
 | `MAX_FILESIZE_MB` | `500` | biggest file kept in R2 |
 | `LINK_TTL_DAYS` | `7` | how long Watch/Download links work |
 | `ALLOWED_CHAT_IDS` | empty | channel/group IDs whose posts are processed |

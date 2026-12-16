@@ -36,6 +36,7 @@ const ALERT_CHAT = -100777;
 // phone (tag:ytdlp, not connected) and tv (no tag, so never used).
 let laptopUp = false;
 const downloadsBy = { laptop: 0, render: 0 };
+const ytdlpRequests = [];
 const healthy = (node) => ({ ok: true, node, os: 'Linux', yt_dlp: '2026.12.01', ffmpeg: 'ffmpeg version 7.1', js_runtime: 'deno: deno 2.5', free_mb: 40960, missing: [], warnings: [] });
 
 const mock = createServer(async (req, res) => {
@@ -55,12 +56,14 @@ const mock = createServer(async (req, res) => {
     if (ct.includes('multipart')) {
       const m = body.toString('latin1').match(/name="chat_id"\r\n\r\n([^\r]+)/);
       params.chat_id = m && m[1];
-      params.uploadField = body.toString('latin1').match(/name="(video|photo|document)"; filename="([^"]+)"/)?.slice(1);
+      params.uploadField = body.toString('latin1').match(/name="(video|photo|document|audio|animation)"; filename="([^"]+)"/)?.slice(1);
     }
     calls.push({ method, params });
     const message_id = nextId++;
     if (method === 'sendVideo') return json({ ok: true, result: { message_id, video: { file_id: `FILE_${message_id}` } } });
     if (method === 'sendPhoto') return json({ ok: true, result: { message_id, photo: [{ file_id: `PHOTO_${message_id}` }] } });
+    if (method === 'sendAudio') return json({ ok: true, result: { message_id, audio: { file_id: `AUDIO_${message_id}` } } });
+    if (method === 'sendDocument') return json({ ok: true, result: { message_id, document: { file_id: `DOC_${message_id}` } } });
     return json({ ok: true, result: { message_id } });
   }
 
@@ -117,7 +120,14 @@ const mock = createServer(async (req, res) => {
   }
   if (url.pathname === '/ytdlp/download') {
     assert.equal(req.headers.authorization, 'Bearer home-key');
-    const { url: link } = JSON.parse(body.toString());
+    const request = JSON.parse(body.toString());
+    const link = request.url;
+    ytdlpRequests.push(request);
+    if (link.includes('/video/6') && request.options?.mode === 'audio') {
+      downloadsBy.render++;
+      res.writeHead(200, { 'content-type': 'audio/ogg', 'content-length': 4000, 'x-filename': 'tiktok_6.opus', 'x-title': 'Song', 'x-uploader': 'Band' });
+      return res.end(media(4000));
+    }
     if (link.includes('/video/3') || link.includes('/video/5')) {
       downloadsBy.render++;
       res.writeHead(200, {
@@ -222,6 +232,15 @@ const send = (message, headers = {}) =>
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': secret, ...headers },
     body: JSON.stringify({ update_id: updateId++, message: { message_id: updateId, date: 0, chat: { id: USER, type: 'private' }, from: { id: USER }, ...message } }),
+  });
+const press = (data, messageId) =>
+  fetch(`${base}/telegram`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': secret },
+    body: JSON.stringify({
+      update_id: updateId++,
+      callback_query: { id: `cq${updateId}`, from: { id: USER }, data, message: { message_id: messageId, date: 0, chat: { id: USER, type: 'private' } } },
+    }),
   });
 const callsSince = (n) => calls.slice(n);
 const results = [];
@@ -433,6 +452,58 @@ try {
       await send({ text: '/recent' });
       const r = await waitFor(async () => callsSince(n2).find((c) => c.method === 'sendMessage' && c.params.parse_mode === 'HTML'));
       assert.match(r.params.text, /Watch<\/a>/);
+    });
+  }
+
+  if (!CONTAINER) {
+    let menuId;
+    await check('/settings shows the menu; a tap changes and saves a setting', async () => {
+      const n = calls.length;
+      await send({ text: '/settings' });
+      const m = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendMessage' && /Audio format: mp3/.test(c.params.text)));
+      const buttons = m.params.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+      assert.ok(buttons.includes('st:o:audioFormat') && buttons.includes('st:r'));
+      menuId = 9000;
+      const n2 = calls.length;
+      await press('st:o:audioFormat', menuId);
+      const choices = await waitFor(async () => callsSince(n2).find((c) => c.method === 'editMessageText'));
+      assert.ok(choices.params.reply_markup.inline_keyboard.flat().some((b) => b.text.includes('✅') && b.text.includes('mp3')));
+      const n3 = calls.length;
+      await press('st:s:audioFormat:4', menuId); // opus
+      const saved = await waitFor(async () => callsSince(n3).find((c) => c.method === 'editMessageText'));
+      assert.match(saved.params.text, /Audio format: opus/);
+      assert.ok(callsSince(n2).filter((c) => c.method === 'answerCallbackQuery').length >= 2, 'taps are answered');
+      assert.equal(String(callsSince(n3).find((c) => c.method === 'answerCallbackQuery').params.text), 'Saved');
+    });
+
+    await check('/audio sends your audio settings to yt-dlp and the result as audio', async () => {
+      const n = calls.length;
+      const before = ytdlpRequests.length;
+      await send({ text: '/audio https://www.tiktok.com/@a/video/6' });
+      const a = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendAudio'), 60000);
+      const req = ytdlpRequests.slice(before).find((r) => r.url.includes('/video/6'));
+      assert.equal(req.options.mode, 'audio');
+      assert.equal(req.options.audioFormat, 'opus');
+      assert.equal(req.options.audioBitrate, '128');
+      assert.equal(a.params.uploadField[0], 'audio');
+      assert.equal(a.params.uploadField[1], 'Song - Band.opus');
+    });
+
+    await check('a changed video setting makes a new copy; changing it back reuses the first', async () => {
+      const run = async () => {
+        const n = calls.length;
+        await send({ text: 'https://www.tiktok.com/@u/video/3' });
+        return waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'), 60000);
+      };
+      const before = downloadsBy.render;
+      await press(`st:s:quality:${['max', '2160', '1440', '1080', '720', '480', '360', '240', '144'].indexOf('720')}`, menuId);
+      await run();
+      assert.equal(downloadsBy.render, before + 1, '720p is a new download');
+      assert.equal(ytdlpRequests.at(-1).options.quality, '720');
+      await press('st:r', menuId);
+      await waitFor(async () => calls.at(-1)?.method === 'answerCallbackQuery');
+      await run();
+      assert.equal(downloadsBy.render, before + 1, 'back on the defaults, the first copy is sent again');
     });
   }
 

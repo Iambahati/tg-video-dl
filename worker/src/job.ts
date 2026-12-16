@@ -5,6 +5,7 @@ import { linkSecret, limits } from './config.ts';
 import { findSaved, insertVideo, setFileId } from './db.ts';
 import { UserFacingError, WakingUpError, guessType, resolveMedia } from './extractors.ts';
 import { signedUrl } from './links.ts';
+import { contentDisposition, defaultPrefs, fileName, loadPrefs, variantOf } from './prefs.ts';
 import { TooLargeError, contentTypeFor, fmtBytes, objectKey, pickExtension, putResponse, sha256Hex } from './storage.ts';
 import { BOT_UPLOAD_LIMIT, fileIdOf, tg } from './telegram.ts';
 import type { UploadFile } from './telegram.ts';
@@ -27,8 +28,14 @@ export async function processJob(job: Job, env: Env, opts: JobOptions = {}): Pro
   const status = (text: string) => (job.statusId ? bot.editMessageText(chatId, job.statusId, text) : null);
 
   try {
-    // Already saved? Re-send the stored copy instead of downloading again.
-    const saved = await findSaved(env.DB, link.url);
+    // Settings as they were when the link was sent (older queued jobs: as they are now).
+    const prefs = job.prefs || (await loadPrefs(env, chatId));
+    job.prefs = prefs;
+    const variant = await variantOf(prefs);
+    const isDefault = variant === (await variantOf(defaultPrefs(env)));
+
+    // Already saved with these settings? Re-send the stored copy instead of downloading again.
+    const saved = await findSaved(env.DB, link.url, variant, isDefault);
     if (saved.length && (await allExist(env.BUCKET, saved))) {
       await status(`♻️ Already saved, sending your copy…`);
       await deliver(job, env, saved);
@@ -37,7 +44,7 @@ export async function processJob(job: Job, env: Env, opts: JobOptions = {}): Pro
     }
 
     await status(`⏳ Fetching from ${link.label}…`);
-    const { items, via } = await resolveMedia(link, env, { deferWake: !!opts.canWait });
+    const { items, via } = await resolveMedia(link, env, { deferWake: !!opts.canWait, prefs });
     const { maxBytes, maxItems } = limits(env);
     const picked = items.slice(0, maxItems);
     const hash = await sha256Hex(link.url);
@@ -50,12 +57,36 @@ export async function processJob(job: Job, env: Env, opts: JobOptions = {}): Pro
       const ct = res.headers.get('content-type');
       const ext = pickExtension(item.filename, ct);
       const contentType = contentTypeFor(ext, ct);
-      const key = objectKey({ platform: link.platform, postId: link.postId, hash, index: i, count: picked.length, ext });
+      const key = objectKey({
+        platform: link.platform,
+        postId: link.postId,
+        hash,
+        index: i,
+        count: picked.length,
+        ext,
+        variant: isDefault ? undefined : variant,
+      });
       const meta = item.meta || {};
+      const kind = guessType(`x.${ext}`, contentType) || item.type;
+      const name =
+        item.named && item.filename
+          ? item.filename
+          : fileName(prefs.filenames, {
+              title: meta.title,
+              author: meta.uploader,
+              service: link.platform,
+              id: meta.id || link.postId,
+              width: meta.width,
+              height: meta.height,
+              codec: meta.vcodec,
+              ext,
+              audio: kind === 'audio',
+            }).replace(/(\.[a-z0-9]+)$/i, picked.length > 1 ? ` ${i + 1}$1` : '$1');
       const obj = await putResponse(env.BUCKET, key, res, {
         maxBytes,
-        httpMetadata: { contentType, contentDisposition: `inline; filename="${key.split('/').pop()}"` },
+        httpMetadata: { contentType, contentDisposition: contentDisposition('inline', name) },
         customMetadata: {
+          filename: name,
           source: job.sourceUrl,
           platform: link.platform,
           via,
@@ -81,6 +112,7 @@ export async function processJob(job: Job, env: Env, opts: JobOptions = {}): Pro
         media_index: i,
         status: 'success',
         node: item.node || null,
+        variant,
       };
       row.id = await insertVideo(env.DB, row);
       rows.push(row);
@@ -140,9 +172,12 @@ export async function deliver(job: Job, env: Env, rows: SavedRow[]): Promise<voi
   const bot = tg(env);
   const { linkTtlSeconds } = limits(env);
   const secret = linkSecret(env);
+  const sendAs = job.prefs?.sendAs || 'auto';
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    const kind: MediaKind = guessType(row.r2_key, row.content_type) || 'document';
+    const guessed: MediaKind = guessType(row.r2_key, row.content_type) || 'document';
+    // "Send as file" keeps the original file (no Telegram re-compression); photos stay photos.
+    const kind: MediaKind = sendAs === 'file' && guessed !== 'photo' ? 'document' : guessed;
     const watch = await signedUrl(job.baseUrl, row.r2_key, secret, { ttlSeconds: linkTtlSeconds });
     const download = await signedUrl(job.baseUrl, row.r2_key, secret, { ttlSeconds: linkTtlSeconds, download: true });
     const buttons = canUseButtons(job.baseUrl)
@@ -152,11 +187,14 @@ export async function deliver(job: Job, env: Env, rows: SavedRow[]): Promise<voi
     const extra = { caption, reply_parameters: { message_id: job.replyTo, allow_sending_without_reply: true }, reply_markup: buttons };
 
     const size = row.filesize_bytes || 0;
-    const sendable = kind === 'photo' ? size <= PHOTO_LIMIT : size <= BOT_UPLOAD_LIMIT;
+    const sendable = sendAs !== 'link' && (kind === 'photo' ? size <= PHOTO_LIMIT : size <= BOT_UPLOAD_LIMIT);
     if (!sendable) {
+      const why =
+        sendAs === 'link'
+          ? `📦 ${fmtBytes(size)}, saved in R2 (your settings send links only).`
+          : `📦 ${fmtBytes(size)} is over Telegram's ${kind === 'photo' ? '10' : '50'} MB bot upload limit, so it's saved in R2 only.`;
       const text =
-        `${caption}\n\n📦 ${fmtBytes(size)} is over Telegram's ${kind === 'photo' ? '10' : '50'} MB bot upload limit, ` +
-        `so it's saved in R2 only. Links work for ${Math.round(linkTtlSeconds / 86400)} days; /recent makes fresh ones.` +
+        `${caption}\n\n${why} Links work for ${Math.round(linkTtlSeconds / 86400)} days; /recent makes fresh ones.` +
         (buttons ? '' : `\n\nWatch: ${watch}\nDownload: ${download}`);
       await bot.sendMessage(job.chatId, text, { reply_parameters: extra.reply_parameters, reply_markup: buttons });
       continue;
@@ -170,7 +208,7 @@ export async function deliver(job: Job, env: Env, rows: SavedRow[]): Promise<voi
       const obj = await env.BUCKET.get(row.r2_key);
       if (!obj) throw new Error(`R2 object missing: ${row.r2_key}`);
       const blob = new Blob([await obj.arrayBuffer()], { type: row.content_type || 'application/octet-stream' });
-      const media: UploadFile = { blob, filename: row.r2_key.split('/').pop() || 'file' };
+      const media: UploadFile = { blob, filename: obj.customMetadata?.filename || row.r2_key.split('/').pop() || 'file' };
       try {
         sent = await bot.sendMedia(kind, job.chatId, media, extra);
       } catch (e) {

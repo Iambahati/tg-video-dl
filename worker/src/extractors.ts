@@ -7,6 +7,7 @@
 
 import { containerKey } from './container.ts';
 import { checkNode, listNodes, nodeUrl, poolConfigured, shuffle, staticNodes, tailscaleSkipNote, type YtdlpNode } from './nodes.ts';
+import { cobaltOptions, ytdlpOptions, type Prefs } from './prefs.ts';
 import type { Env, Link, MediaItem, MediaKind } from './types.ts';
 
 export class UserFacingError extends Error {
@@ -37,6 +38,8 @@ export interface ResolveOptions {
    * a little later) instead of holding the job open while it wakes.
    */
   deferWake?: boolean;
+  /** The chat's download settings; without them the services use their own defaults. */
+  prefs?: Prefs;
 }
 
 const COBALT_ERRORS: Record<string, string> = {
@@ -127,7 +130,7 @@ interface CobaltResponse {
   text?: string;
 }
 
-async function viaCobalt(link: Link, env: Env): Promise<MediaItem[]> {
+async function viaCobalt(link: Link, env: Env, opts: ResolveOptions): Promise<MediaItem[]> {
   if (!env.COBALT_API_URL) return [];
   const headers: Record<string, string> = { Accept: 'application/json', 'Content-Type': 'application/json' };
   if (env.COBALT_API_KEY) headers.Authorization = `Api-Key ${env.COBALT_API_KEY}`;
@@ -138,9 +141,7 @@ async function viaCobalt(link: Link, env: Env): Promise<MediaItem[]> {
       headers,
       body: JSON.stringify({
         url: link.url,
-        videoQuality: env.VIDEO_QUALITY || '1080',
-        filenameStyle: 'basic',
-        downloadMode: 'auto',
+        ...(opts.prefs ? cobaltOptions(opts.prefs) : { videoQuality: env.VIDEO_QUALITY || '1080', filenameStyle: 'basic', downloadMode: 'auto' }),
       }),
     });
   } catch {
@@ -158,7 +159,8 @@ async function viaCobalt(link: Link, env: Env): Promise<MediaItem[]> {
     case 'tunnel':
     case 'redirect':
     case 'stream': // older cobalt versions
-      return [{ url: data.url, filename: data.filename, type: guessType(data.filename) || 'video' }];
+      // cobalt already names the file in the chosen filename style.
+      return [{ url: data.url, filename: data.filename, named: true, type: guessType(data.filename) || 'video' }];
     case 'picker':
       return (data.picker || []).map((p): MediaItem => ({ url: p.url, type: p.type === 'photo' ? 'photo' : 'video' }));
     case 'error': {
@@ -176,7 +178,13 @@ async function viaCobalt(link: Link, env: Env): Promise<MediaItem[]> {
   }
 }
 
-async function viaContainer(link: Link, env: Env): Promise<MediaItem[]> {
+/** The request body for the yt-dlp service: the link plus the chat's settings. */
+function ytdlpBody(link: Link, env: Env, opts: ResolveOptions): string {
+  const maxHeight = Number(opts.prefs?.quality === 'max' ? 4320 : opts.prefs?.quality || env.VIDEO_QUALITY) || 1080;
+  return JSON.stringify({ url: link.url, maxHeight, ...(opts.prefs ? { options: ytdlpOptions(opts.prefs) } : {}) });
+}
+
+async function viaContainer(link: Link, env: Env, opts: ResolveOptions): Promise<MediaItem[]> {
   if (!env.YTDLP_CONTAINER) return [];
   // One instance is plenty for personal use; it handles several downloads at once.
   const stub = env.YTDLP_CONTAINER.getByName('instance-0');
@@ -186,7 +194,7 @@ async function viaContainer(link: Link, env: Env): Promise<MediaItem[]> {
     res = await stub.fetch('http://container/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({ url: link.url, maxHeight: Number(env.VIDEO_QUALITY) || 1080 }),
+      body: ytdlpBody(link, env, opts),
     });
   } catch (e) {
     console.error('container call failed', e instanceof Error ? e.message : e);
@@ -217,7 +225,7 @@ async function viaYtdlp(link: Link, env: Env, opts: ResolveOptions): Promise<Med
   let lastErr: unknown;
   for (const node of ready) {
     try {
-      return await downloadOn(node, link, env);
+      return await downloadOn(node, link, env, opts);
     } catch (err) {
       lastErr = err;
       if (!(err instanceof UserFacingError) || !err.retryable || err.final) throw err;
@@ -229,7 +237,7 @@ async function viaYtdlp(link: Link, env: Env, opts: ResolveOptions): Promise<Med
   for (const node of sleeping) {
     try {
       await wakeYtdlp(node, env);
-      return await downloadOn(node, link, env);
+      return await downloadOn(node, link, env, opts);
     } catch (err) {
       lastErr = err;
       if (!(err instanceof UserFacingError) || !err.retryable || err.final) throw err;
@@ -242,7 +250,7 @@ async function viaYtdlp(link: Link, env: Env, opts: ResolveOptions): Promise<Med
   });
 }
 
-async function downloadOn(node: YtdlpNode, link: Link, env: Env): Promise<MediaItem[]> {
+async function downloadOn(node: YtdlpNode, link: Link, env: Env, opts: ResolveOptions): Promise<MediaItem[]> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (env.YTDLP_API_KEY) headers.Authorization = `Bearer ${env.YTDLP_API_KEY}`;
   let res: Response;
@@ -250,7 +258,7 @@ async function downloadOn(node: YtdlpNode, link: Link, env: Env): Promise<MediaI
     res = await fetch(nodeUrl(node, 'download'), {
       method: 'POST',
       headers,
-      body: JSON.stringify({ url: link.url, maxHeight: Number(env.VIDEO_QUALITY) || 1080 }),
+      body: ytdlpBody(link, env, opts),
     });
   } catch {
     throw new UserFacingError(`Couldn't reach the yt-dlp machine ${node.name}.`, { retryable: true });
@@ -307,17 +315,23 @@ async function ytdlpResult(res: Response, who: string): Promise<MediaItem[]> {
     width: Number(h('x-width')) || null,
     height: Number(h('x-height')) || null,
     uploadDate: h('x-upload-date'),
+    id: h('x-id'),
+    service: h('x-extractor'),
+    vcodec: h('x-vcodec'),
   };
   return [{ response: res, filename, meta, type: guessType(filename, res.headers.get('content-type')) || 'video' }];
 }
 
 export function guessType(filename: string | null | undefined, contentType?: string | null): MediaKind | null {
   const ct = (contentType || '').toLowerCase();
+  if (ct.startsWith('image/gif')) return 'animation';
   if (ct.startsWith('image/')) return 'photo';
+  if (ct.startsWith('audio/')) return 'audio';
   if (ct.startsWith('video/')) return 'video';
   const ext = (filename || '').split('.').pop()?.toLowerCase() ?? '';
   if (['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(ext)) return 'photo';
   if (['mp4', 'mov', 'webm', 'mkv', 'm4v'].includes(ext)) return 'video';
-  if (['mp3', 'm4a', 'opus', 'ogg'].includes(ext)) return 'audio';
+  if (ext === 'gif') return 'animation';
+  if (['mp3', 'm4a', 'opus', 'ogg', 'wav'].includes(ext)) return 'audio';
   return null;
 }
