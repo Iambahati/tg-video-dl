@@ -1,0 +1,19 @@
+{
+  "name": "tg-video-dl-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:containers": "node scripts/containers.mjs && wrangler dev -c wrangler.containers.toml",
+    "deploy": "wrangler deploy",
+    "deploy:containers": "node scripts/containers.mjs && wrangler deploy -c wrangler.containers.toml",
+    "setup": "node scripts/setup.mjs",
+    "test": "node --test test/*.test.ts",
+    "types": "wrangler types --include-env=false",
+    "typecheck": "wrangler types --include-env=false && tsc"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "wrangler": "^4"
+  }
+}

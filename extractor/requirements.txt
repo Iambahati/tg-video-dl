@@ -1,0 +1,3 @@
+# Unpinned on purpose: platforms change often and yt-dlp ships fixes quickly. The service
+# also updates yt-dlp itself each time it starts (see server.py).
+yt-dlp[default]

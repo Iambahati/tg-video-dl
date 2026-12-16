@@ -1,0 +1,157 @@
+name: Deploy Cloudflare Worker
+
+on:
+  push:
+    branches: [master]
+    paths: ["worker/**", "extractor/**", ".github/workflows/deploy-worker.yml"]
+  pull_request:
+    paths: ["worker/**", "extractor/**", ".github/workflows/deploy-worker.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: worker
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: End-to-end test (local wrangler dev, mocked Telegram and cobalt)
+        run: node test/e2e/run.mjs
+        env:
+          WRANGLER_SEND_METRICS: "false"
+      - name: End-to-end test with the yt-dlp container (yt-dlp stubbed inside it)
+        run: node test/e2e/run.mjs --container
+        env:
+          WRANGLER_SEND_METRICS: "false"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the real yt-dlp image (layers cached between runs)
+        uses: docker/build-push-action@v6
+        with:
+          context: extractor
+          load: true
+          tags: tg-video-dl-extractor
+          cache-from: type=gha,scope=extractor
+          cache-to: type=gha,mode=max,scope=extractor
+      - name: Check the yt-dlp service starts and answers /health
+        run: |
+          docker run -d --name ytdlp-check -e API_KEY=check -p 8080:8080 tg-video-dl-extractor
+          for i in $(seq 1 120); do curl -fsS localhost:8080/health && break; sleep 1; done  # it updates yt-dlp first
+          curl -fsS localhost:8080/health
+          # With the key, /health lists the requirements; the image must have them all.
+          curl -fsS -H 'Authorization: Bearer check' localhost:8080/health \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d); assert d["ok"] and d["ffmpeg"] and d["js_runtime"], d'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/download)" = 401
+          docker logs ytdlp-check
+          docker rm -f ytdlp-check
+      - name: Check yt-dlp, ffmpeg and Deno inside the image, and its size
+        run: |
+          docker run --rm --entrypoint sh tg-video-dl-extractor -c 'python -c "import yt_dlp; print(yt_dlp.version.__version__)" && ffmpeg -version | head -1 && ffprobe -version | head -1 && deno --version | head -1'
+          docker image ls tg-video-dl-extractor --format 'Image size: {{.Size}}'
+          docker history tg-video-dl-extractor --format '{{.Size}}\t{{.CreatedBy}}' | cut -c1-110
+      - name: Download and join real stream layouts with yt-dlp and the image's ffmpeg
+        run: docker run --rm -e YTDLP_AUTO_UPDATE=0 -v "$GITHUB_WORKSPACE/extractor/tests:/tests:ro" --entrypoint sh tg-video-dl-extractor /tests/formats.sh
+      - name: Check that the /settings choices reach yt-dlp and ffmpeg inside the image
+        run: docker run --rm -e YTDLP_AUTO_UPDATE=0 -e SERVER_DIR=/app -e PYTHONDONTWRITEBYTECODE=1 -v "$GITHUB_WORKSPACE/extractor/tests:/tests:ro" --entrypoint python tg-video-dl-extractor -m unittest discover -s /tests -v
+
+  deploy:
+    needs: test
+    # Only deploy from the default branch (push or manual run), never from pull requests.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - run: npm ci
+
+      - name: Create R2 bucket, D1 database and queue if missing; apply migrations
+        run: npm run setup
+
+      # Free plan by default. With the repository variable USE_CONTAINERS=true (Workers Paid), it
+      # also builds ../extractor/Dockerfile and runs yt-dlp on Cloudflare Containers.
+      - name: Deploy
+        id: deploy
+        env:
+          USE_CONTAINERS: ${{ vars.USE_CONTAINERS }}
+          # The ffmpeg switch: set the repository variable FFMPEG to "on" to let the bot use
+          # your Tailscale machines too. Unset: wrangler.toml decides.
+          FFMPEG: ${{ vars.FFMPEG }}
+          # The cobalt switch: set the repository variable COBALT to "on" to use your cobalt
+          # instance as a backup when yt-dlp can't get a post.
+          COBALT: ${{ vars.COBALT }}
+          # Storage: KEEP_DAYS (delete files older than this every night), STORAGE_LIMIT_GB
+          # (warned at 80%) and WEEKLY_SUMMARY ("off" stops it) override wrangler.toml when set.
+          KEEP_DAYS: ${{ vars.KEEP_DAYS }}
+          STORAGE_LIMIT_GB: ${{ vars.STORAGE_LIMIT_GB }}
+          WEEKLY_SUMMARY: ${{ vars.WEEKLY_SUMMARY }}
+          ALERT_CHAT_ID: ${{ vars.ALERT_CHAT_ID }}
+        run: |
+          extra=""
+          if [ -n "$FFMPEG" ]; then extra="--var FFMPEG:$FFMPEG"; fi
+          if [ -n "$COBALT" ]; then extra="$extra --var COBALT:$COBALT"; fi
+          for v in KEEP_DAYS STORAGE_LIMIT_GB WEEKLY_SUMMARY ALERT_CHAT_ID; do
+            if [ -n "${!v}" ]; then extra="$extra --var $v:${!v}"; fi
+          done
+          if [ "$USE_CONTAINERS" = "true" ]; then
+            npm run deploy:containers -- $extra | tee deploy.log
+          else
+            npx wrangler deploy $extra | tee deploy.log
+          fi
+          url=$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' deploy.log | head -1)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Worker secrets
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID }}
+          YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
+          COBALT_API_URL: ${{ secrets.COBALT_API_URL }}
+          COBALT_API_KEY: ${{ secrets.COBALT_API_KEY }}
+          YTDLP_API_URL: ${{ secrets.YTDLP_API_URL }}
+          YTDLP_API_KEY: ${{ secrets.YTDLP_API_KEY }}
+          TAILSCALE_OAUTH_CLIENT_ID: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          TAILSCALE_OAUTH_CLIENT_SECRET: ${{ secrets.TAILSCALE_OAUTH_CLIENT_SECRET }}
+        run: |
+          node -e '
+            const names = ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID","YTDLP_COOKIES","COBALT_API_URL","COBALT_API_KEY","YTDLP_API_URL","YTDLP_API_KEY","TAILSCALE_OAUTH_CLIENT_ID","TAILSCALE_OAUTH_CLIENT_SECRET"];
+            const out = {};
+            for (const n of names) if (process.env[n]) out[n] = process.env[n];
+            for (const n of ["TELEGRAM_BOT_TOKEN","ALLOWED_USER_ID"]) if (!out[n]) { console.error(`Missing GitHub secret ${n}`); process.exit(1); }
+            require("fs").writeFileSync("secrets.json", JSON.stringify(out));
+          '
+          npx wrangler secret bulk secrets.json
+          rm -f secrets.json
+
+      - name: Point the Telegram webhook at the Worker
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          WORKER_URL: ${{ vars.WORKER_URL || steps.deploy.outputs.url }}
+        run: |
+          test -n "$WORKER_URL" || { echo "Could not find the Worker URL; set a WORKER_URL repository variable."; exit 1; }
+          # The secret upload above starts a new version; give it a moment to go live.
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS -X POST -H "X-Setup-Key: $TELEGRAM_BOT_TOKEN" "$WORKER_URL/setup-webhook"; then echo; exit 0; fi
+            sleep 5
+          done
+          exit 1

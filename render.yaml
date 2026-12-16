@@ -1,0 +1,19 @@
+# Free hosting for the yt-dlp service (extractor/) on Render, for the free Cloudflare setup.
+# Render: New > Blueprint > pick this repo. Then copy the service's URL and its API_KEY value
+# into the YTDLP_API_URL and YTDLP_API_KEY GitHub secrets. See worker/README.md.
+services:
+  - type: web
+    name: tg-video-dl-ytdlp
+    runtime: docker
+    plan: free
+    dockerfilePath: ./extractor/Dockerfile
+    dockerContext: ./extractor
+    healthCheckPath: /health
+    buildFilter:
+      paths:
+        - extractor/**
+    envVars:
+      - key: API_KEY
+        generateValue: true
+      - key: MAX_FILESIZE_MB
+        value: "500"

@@ -1,0 +1,103 @@
+# Cloudflare Worker for tg-video-dl. Secrets are NOT stored here; see README "Deploying to Cloudflare".
+name = "tg-video-dl"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+# Order to try extractors in. "ytdlp" is the yt-dlp service in ../extractor (Render via
+# YTDLP_API_URL, and your Tailscale machines with FFMPEG on); "cobalt" is your own cobalt instance
+# (COBALT_API_URL), used only with COBALT = "on"; "container" is yt-dlp on Cloudflare Containers
+# (added by `npm run deploy:containers`, Workers Paid only).
+EXTRACTORS = "ytdlp,cobalt"
+# The cobalt switch. "on" makes your cobalt instance a backup for when yt-dlp can't get a post.
+# The repository variable COBALT overrides this when deploying.
+COBALT = "off"
+# The ffmpeg switch. "on" adds your Tailscale machines (yt-dlp with ffmpeg) to the pool next
+# to YTDLP_API_URL. It needs a Tailscale key; without one the machines are skipped
+# and a failed download says so. The repository variable FFMPEG overrides this when deploying.
+FFMPEG = "off"
+# Container size, used only with containers: lite (256 MiB), basic (1 GiB), standard-1 (4 GiB) ...
+CONTAINER_INSTANCE = "basic"
+VIDEO_QUALITY = "1080"
+# Largest file to keep in R2. Files over 50 MB are sent as links instead of Telegram uploads.
+MAX_FILESIZE_MB = "500"
+LINK_TTL_DAYS = "7"
+# Optional: channel/group chat IDs whose posts are processed (comma-separated). Users are allowed via the ALLOWED_USER_ID secret.
+ALLOWED_CHAT_IDS = ""
+# When the only yt-dlp machine is asleep (Render's free plan), the link goes back on the queue
+# and is tried again this many times, this many seconds apart, while it wakes.
+WAKE_RETRIES = "3"
+WAKE_RETRY_SECONDS = "30"
+# Where machine alerts, the storage warning and the weekly summary go (a channel or chat ID).
+# Empty: the first ALLOWED_CHAT_IDS entry, else you.
+ALERT_CHAT_ID = ""
+# R2 space to plan for in GB (10 is the free allowance). You're warned once at 80%.
+STORAGE_LIMIT_GB = "10"
+# Delete saved files older than this many days, every night at 03:00 UTC. Empty: keep everything.
+# The copies already sent to Telegram stay in your chats either way.
+KEEP_DAYS = ""
+# "off" stops the Monday summary.
+WEEKLY_SUMMARY = "on"
+# yt-dlp machines on Tailscale (needs FFMPEG = "on" and the TAILSCALE_OAUTH_* secrets): every machine with this
+# tag, or only the hostnames in TAILSCALE_HOSTS (comma-separated) if you set it.
+TAILSCALE_TAG = "tag:ytdlp"
+TAILSCALE_HOSTS = ""
+# How the Worker reaches a machine; {name} is its MagicDNS name. Tailscale Funnel serves https://{name}.
+TAILSCALE_NODE_URL = "https://{name}"
+
+# Secrets (set with `wrangler secret put NAME`, or by the GitHub Actions workflow):
+#   TELEGRAM_BOT_TOKEN   required, from @BotFather
+#   ALLOWED_USER_ID      required, your Telegram user ID (comma-separate several)
+#   YTDLP_COOKIES        optional, containers only: cookies.txt text for posts that need a login (under 16 KB)
+#   COBALT_API_URL       optional backup with COBALT = "on", e.g. https://cobalt.example.com/  (your own instance)
+#   COBALT_API_KEY       the UUID from your cobalt keys.json
+#   YTDLP_API_URL        fixed yt-dlp services (../extractor), comma-separated, e.g. a Render service
+#   YTDLP_API_KEY        the key you set on every yt-dlp machine (the same key everywhere)
+#   TAILSCALE_OAUTH_CLIENT_ID / TAILSCALE_OAUTH_CLIENT_SECRET
+#                        a Tailscale OAuth client with the devices:core:read scope, to see which
+#                        machines are online (or TAILSCALE_API_KEY, which expires after 90 days)
+#   WEBHOOK_SECRET / LINK_SECRET   optional; derived from the bot token if unset
+
+# yt-dlp on Cloudflare Containers is optional (Workers Paid plan, $5/month). This file is the
+# free setup; `npm run deploy:containers` adds the container blocks from scripts/containers.mjs.
+
+# Every 5 minutes: checks the Tailscale yt-dlp machines and alerts the channel when one drops
+# or returns (src/monitor.ts). Fixed addresses like Render aren't pinged, so they can sleep.
+# 03:00 UTC daily: deletes files older than KEEP_DAYS and warns when R2 is 80% full.
+# 06:00 UTC Mondays (09:00 in Nairobi): the weekly summary. These must match src/index.ts.
+[triggers]
+crons = ["*/5 * * * *", "0 3 * * *", "0 6 * * 1"]
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "tg-video-dl"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tg-video-dl"
+# Filled in by `npm run setup` or the deploy workflow (wrangler d1 create tg-video-dl prints it).
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[queues.producers]]
+binding = "JOBS"
+queue = "tg-video-dl-jobs"
+
+[[queues.consumers]]
+queue = "tg-video-dl-jobs"
+max_batch_size = 1
+max_batch_timeout = 1
+# Room for WAKE_RETRIES tries while a sleeping yt-dlp machine wakes, plus one more.
+max_retries = 4
+# A job that still fails goes here, and the chat gets a failure message with a Retry button.
+dead_letter_queue = "tg-video-dl-jobs-failed"
+
+[[queues.consumers]]
+queue = "tg-video-dl-jobs-failed"
+max_batch_size = 10
+max_retries = 2

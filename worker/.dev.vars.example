@@ -1,0 +1,9 @@
+# Copy to .dev.vars for `wrangler dev` (never commit .dev.vars)
+TELEGRAM_BOT_TOKEN=123456:your-bot-token-from-botfather
+ALLOWED_USER_ID=123456789
+# wrangler dev runs the yt-dlp container locally when Docker is running.
+# Optional fallbacks:
+# COBALT_API_URL=https://cobalt.example.com/
+# COBALT_API_KEY=00000000-0000-4000-8000-000000000000
+# YTDLP_API_URL=https://ytdlp.example.com
+# YTDLP_API_KEY=change-me
