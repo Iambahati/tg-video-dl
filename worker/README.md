@@ -31,7 +31,7 @@ choice:
 | Option | Cost | Good | Not so good |
 |---|---|---|---|
 | **A. Your own computer or Raspberry Pi** (default) | free | Instagram and TikTok block home internet less often than data centres | The machine has to stay on |
-| **B. Render's free plan** | free | Nothing to keep running at home | Data-centre IP; the Worker's 5-minute check keeps it from sleeping |
+| **B. Render's free plan** | free | Nothing to keep running at home | Data-centre IP; sleeps when idle, so the first link after a quiet spell waits about a minute |
 | **C. Cloudflare Containers** | Workers Paid, $5/month | Everything on Cloudflare, starts on demand | Costs money; data-centre IP |
 | **D. Several machines on Tailscale** | free | Random pick among the ones online, failover, alerts when one drops | Each machine needs Tailscale and the service |
 
@@ -100,8 +100,12 @@ Needs Docker. From the repo:
 cd extractor
 cp .env.example .env        # put the key in YTDLP_API_KEY
 docker compose up -d --build
-curl -s localhost:8080/health   # {"ok": true, "yt_dlp": "..."}
+curl -s localhost:8080/health   # {"ok": true}
 ```
+
+The image is Alpine with ffmpeg and QuickJS (the JavaScript runtime yt-dlp needs for
+YouTube), and it fetches the newest yt-dlp every time it starts. `docker compose restart`
+updates it right away.
 
 The Worker needs an HTTPS address for it. Pick one:
 
@@ -127,30 +131,34 @@ Check it from anywhere: `curl -s https://<your address>/health`.
    `YTDLP_API_KEY` (use that instead of the key you made above).
 
 Render's free plan puts a service to sleep after 15 minutes without requests, and waking it
-takes about a minute. The Worker checks every machine's `/health` every 5 minutes (a cron
-trigger), which keeps it awake, so links don't wait for a cold start. Staying awake uses
-about 744 of the 750 free instance hours a month, so keep only one free service on the
-account. If it does fall asleep, the Worker wakes it and waits up to 90 seconds. Render's
-paid instances never sleep. Check Render's current limits on render.com.
+takes about a minute. The Worker doesn't keep it awake. When a link finds it asleep, the
+Worker asks it to wake, tells you in the chat, and puts the link back on the queue; it tries
+again every 30 seconds (`WAKE_RETRIES`, `WAKE_RETRY_SECONDS`) and the last try waits up to 90
+seconds. Each wake starts a fresh copy of the service, which fetches the newest yt-dlp first.
+Render's paid instances never sleep. Check Render's current limits on render.com.
 
 #### Option D: several of your machines on Tailscale
 
 Use any mix of your own computers; each link goes to a random one that's online and passes
 its requirements check, and if the download fails there, the next one tries. Every 5 minutes
-the Worker checks them all and posts to your Telegram channel when one goes down, comes back
+the Worker checks your Tailscale machines (not Render, so it can sleep) and posts to your Telegram channel when one goes down, comes back
 or joins. `/nodes` in the bot shows the same check right away.
 
 On each machine (Linux, macOS or Windows with WSL):
 
 ```bash
 # Docker: cd extractor && cp .env.example .env && docker compose up -d --build
-# or without Docker (needs Python 3.10+, ffmpeg, and deno for YouTube):
+# or without Docker (needs Python 3.10+, ffmpeg, and for YouTube deno, node 22+ or QuickJS):
 cd extractor
+python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 API_KEY=<the key from above> NODE_NAME=$(hostname) python3 server.py
 ```
 
-Every machine uses the same key (`YTDLP_API_KEY`). Downloads go to `~/tmp/tg-video-dl` and are
+The service updates yt-dlp from PyPI each time it starts and checks again daily, restarting
+itself when no download is running (`YTDLP_AUTO_UPDATE=0` stops this, `YTDLP_NIGHTLY=1`
+follows yt-dlp's nightly builds). Without Docker, run it in a virtual environment so it can
+update itself. Every machine uses the same key (`YTDLP_API_KEY`). Downloads go to `~/tmp/tg-video-dl` and are
 deleted once sent to R2 (`DOWNLOAD_DIR` changes the folder). `GET /health` with the key lists
 what the machine has: yt-dlp and ffmpeg versions, a JavaScript runtime, free disk space, and
 anything missing. A machine that's missing ffmpeg or has under 1 GB free (`MIN_FREE_MB`) gets
@@ -267,6 +275,7 @@ reachable through the Worker and checks a key derived from your bot token as wel
 | `MAX_FILESIZE_MB` | `500` | biggest file kept in R2 |
 | `LINK_TTL_DAYS` | `7` | how long Watch/Download links work |
 | `ALLOWED_CHAT_IDS` | empty | channel/group IDs whose posts are processed |
+| `WAKE_RETRIES`, `WAKE_RETRY_SECONDS` | `3`, `30` | how often a link waiting for a sleeping yt-dlp service is tried again |
 | `ALERT_CHAT_ID` | empty | where machine alerts go (else the first `ALLOWED_CHAT_IDS` entry, else you) |
 | `TAILSCALE_TAG` | `tag:ytdlp` | option D: machines with this tag join the pool |
 | `TAILSCALE_HOSTS` | empty | option D: use these hostnames instead of the tag |

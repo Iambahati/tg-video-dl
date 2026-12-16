@@ -21,6 +21,23 @@ export class UserFacingError extends Error {
   }
 }
 
+/** The only machine available is a free host that is asleep; try again once it has woken. */
+export class WakingUpError extends UserFacingError {
+  machine: string;
+  constructor(machine: string) {
+    super(`The download machine ${machine} is waking up, which takes about a minute.`, { retryable: true });
+    this.machine = machine;
+  }
+}
+
+export interface ResolveOptions {
+  /**
+   * When the only machine is asleep, throw WakingUpError at once (the queue retries the job
+   * a little later) instead of holding the job open while it wakes.
+   */
+  deferWake?: boolean;
+}
+
 const COBALT_ERRORS: Record<string, string> = {
   'error.api.link.invalid': "That link doesn't look like a post I can download.",
   'error.api.link.unsupported': "That link isn't supported yet.",
@@ -40,10 +57,7 @@ const COBALT_ERRORS: Record<string, string> = {
   'error.api.auth.key.not_found': 'The extractor rejected the API key (check COBALT_API_KEY).',
 };
 
-/**
- * @returns {Promise<{items: Array<{url?: string, response?: Response, filename?: string, type: string}>, via: string}>}
- */
-export async function resolveMedia(link: Link, env: Env): Promise<{ items: MediaItem[]; via: string }> {
+export async function resolveMedia(link: Link, env: Env, opts: ResolveOptions = {}): Promise<{ items: MediaItem[]; via: string }> {
   if (link.direct) {
     const name = new URL(link.url).pathname.split('/').pop();
     return { items: [{ url: link.url, filename: name, type: guessType(name) || 'video' }], via: 'direct' };
@@ -53,20 +67,24 @@ export async function resolveMedia(link: Link, env: Env): Promise<{ items: Media
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   let lastErr: unknown;
+  let waking: WakingUpError | undefined;
   for (const name of order) {
     if (!isExtractor(name)) continue;
     const fn = EXTRACTORS[name];
     if (!isConfigured(name, env)) continue;
     try {
-      const items = await fn(link, env);
+      const items = await fn(link, env, opts);
       if (items.length) return { items, via: name };
       lastErr = new UserFacingError('The post had no downloadable media.');
     } catch (err) {
       lastErr = err;
+      if (err instanceof WakingUpError) waking = err;
       // A private/unsupported post won't work with another extractor either; stop early.
       if (err instanceof UserFacingError && !err.retryable && err.final) break;
     }
   }
+  // Nothing else worked, but the yt-dlp machine will be awake soon: wait for it.
+  if (waking) throw waking;
   if (!lastErr) throw new UserFacingError('No extractor is configured. Deploy with the yt-dlp container, or set COBALT_API_URL, YTDLP_API_URL or the Tailscale secrets.');
   throw lastErr;
 }
@@ -79,7 +97,7 @@ function isConfigured(name: ExtractorName, env: Env): boolean {
 }
 
 type ExtractorName = 'container' | 'cobalt' | 'ytdlp';
-const EXTRACTORS: Record<ExtractorName, (link: Link, env: Env) => Promise<MediaItem[]>> = {
+const EXTRACTORS: Record<ExtractorName, (link: Link, env: Env, opts: ResolveOptions) => Promise<MediaItem[]>> = {
   container: viaContainer,
   cobalt: viaCobalt,
   ytdlp: viaYtdlp,
@@ -167,7 +185,7 @@ async function viaContainer(link: Link, env: Env): Promise<MediaItem[]> {
 // static addresses like a Render service. Each link goes to a random machine that passes its
 // requirements check; if the download fails there for a reason another machine could fix
 // (network, crash, out of disk), the next machine is tried.
-async function viaYtdlp(link: Link, env: Env): Promise<MediaItem[]> {
+async function viaYtdlp(link: Link, env: Env, opts: ResolveOptions): Promise<MediaItem[]> {
   let nodes: YtdlpNode[];
   try {
     nodes = await listNodes(env);
@@ -191,6 +209,9 @@ async function viaYtdlp(link: Link, env: Env): Promise<MediaItem[]> {
       if (!(err instanceof UserFacingError) || !err.retryable || err.final) throw err;
     }
   }
+  // The /health check above already asked the sleeping machines to wake. With a queue, let
+  // the job come back in a minute rather than wait here.
+  if (sleeping.length && opts.deferWake) throw new WakingUpError(sleeping[0].name);
   for (const node of sleeping) {
     try {
       await wakeYtdlp(node, env);

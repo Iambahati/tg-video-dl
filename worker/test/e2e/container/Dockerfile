@@ -32,5 +32,5 @@ class YoutubeDL:
     def prepare_filename(self, info):
         return ""
 PY
-ENV PYTHONPATH=/stub PORT=8080
+ENV PYTHONPATH=/stub PORT=8080 YTDLP_AUTO_UPDATE=0
 CMD ["python", "server.py"]

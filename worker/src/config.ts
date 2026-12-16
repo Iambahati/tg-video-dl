@@ -39,5 +39,9 @@ export function limits(env: Env) {
     linkTtlSeconds: (Number(env.LINK_TTL_DAYS) || 7) * 86400,
     maxItems: Number(env.MAX_ITEMS_PER_POST) || 10,
     maxLinksPerMessage: 5,
+    // Tries put back on the queue while a sleeping yt-dlp machine wakes. Keep below
+    // max_retries in wrangler.toml so the final try can still wait for it.
+    wakeRetries: Number(env.WAKE_RETRIES ?? 3),
+    wakeRetrySeconds: Number(env.WAKE_RETRY_SECONDS) || 30,
   };
 }

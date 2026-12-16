@@ -42,15 +42,18 @@ jobs:
       - name: Check the yt-dlp service starts and answers /health
         run: |
           docker run -d --name ytdlp-check -e API_KEY=check -p 8080:8080 tg-video-dl-extractor
-          for i in $(seq 1 30); do curl -fsS localhost:8080/health && break; sleep 1; done
+          for i in $(seq 1 120); do curl -fsS localhost:8080/health && break; sleep 1; done  # it updates yt-dlp first
           curl -fsS localhost:8080/health
           # With the key, /health lists the requirements; the image must have them all.
           curl -fsS -H 'Authorization: Bearer check' localhost:8080/health \
             | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d); assert d["ok"] and d["ffmpeg"] and d["js_runtime"], d'
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/download)" = 401
+          docker logs ytdlp-check
           docker rm -f ytdlp-check
-      - name: Check yt-dlp, ffmpeg and deno inside the image
-        run: docker run --rm --entrypoint sh tg-video-dl-extractor -c 'python -c "import yt_dlp; print(yt_dlp.version.__version__)" && ffmpeg -version | head -1 && deno --version | head -1'
+      - name: Check yt-dlp, ffmpeg and QuickJS inside the image, and its size
+        run: |
+          docker run --rm --entrypoint sh tg-video-dl-extractor -c 'python -c "import yt_dlp; print(yt_dlp.version.__version__)" && ffmpeg -version | head -1 && qjs -h | head -1'
+          docker image ls tg-video-dl-extractor --format 'Image size: {{.Size}}'
 
   deploy:
     needs: test

@@ -30,6 +30,7 @@ const media = (size) => {
 const SMALL = media(2 * MB);
 const BIG = media(60 * MB);
 let ytdlpAwake = false;
+let ytdlpHealthHits = 0;
 const ALERT_CHAT = -100777;
 // Tailscale machines: laptop (tag:ytdlp, can be switched off), desktop (online but no ffmpeg),
 // phone (tag:ytdlp, not connected) and tv (no tag, so never used).
@@ -106,6 +107,7 @@ const mock = createServer(async (req, res) => {
   // The yt-dlp service from ../extractor on a fixed address, like a free Render service (YTDLP_API_URL).
   // It "sleeps" at first, like a free host: one placeholder page before /health answers.
   if (url.pathname === '/ytdlp/health') {
+    ytdlpHealthHits++;
     if (!ytdlpAwake) {
       ytdlpAwake = true;
       res.writeHead(200, { 'content-type': 'text/html' });
@@ -183,6 +185,7 @@ writeFileSync(
     `TAILSCALE_API_BASE=http://127.0.0.1:${MOCK_PORT}/ts`,
     `TAILSCALE_NODE_URL=http://127.0.0.1:${MOCK_PORT}/node/{hostname}/`,
     `ALERT_CHAT_ID=${ALERT_CHAT}`,
+    'WAKE_RETRY_SECONDS=1',
   ].join('\n')
 );
 execFileSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'tg-video-dl', '--local', '--persist-to', persist, '-c', configPath], {
@@ -280,9 +283,11 @@ try {
   // The free setup: the yt-dlp service on your machine, then cobalt
   // (the container mode sends these links to the container instead).
   if (!CONTAINER) {
-    await check('free setup: wakes the yt-dlp service, downloads, file lands in R2 and is sent', async () => {
+    await check('free setup: a sleeping yt-dlp service is woken while the link waits on the queue, then it is saved and sent', async () => {
       const n = calls.length;
       await send({ text: 'https://www.tiktok.com/@u/video/3' });
+      const w = await waitFor(async () => callsSince(n).find((c) => c.method === 'editMessageText' && /waking up/.test(c.params.text)), 30000);
+      assert.match(w.params.text, /waiting in the queue/);
       const v = await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'), 60000);
       assert.ok(v.params.bytes > 2 * MB, 'upload body should contain the 2 MB file from the yt-dlp service');
       assert.ok(ytdlpAwake, 'woke the service with /health first');
@@ -303,8 +308,8 @@ try {
       const n = calls.length;
       await send({ text: 'https://www.tiktok.com/@u/video/5' });
       await waitFor(async () => callsSince(n).find((c) => c.method === 'sendVideo'), 60000);
-      assert.equal(downloadsBy.laptop, 2, 'laptop tried first');
-      assert.equal(downloadsBy.render, 2, 'then the fixed service');
+      assert.ok(downloadsBy.laptop >= 2, 'laptop tried first');
+      assert.equal(downloadsBy.render, 2, 'then the fixed service, once it woke');
     });
 
     await check('D1 records which machine downloaded each file', async () => {
@@ -325,9 +330,10 @@ try {
       return callsSince(n).filter((c) => c.method === 'sendMessage' && Number(c.params.chat_id) === ALERT_CHAT).map((c) => c.params.text).join('\n');
     };
     await check('monitor: alerts the channel once per change, after two failed checks', async () => {
+      const hits = ytdlpHealthHits;
       let a = await cron();
       assert.match(a, /laptop joined the download pool/);
-      assert.match(a, /127\.0\.0\.1:9911 joined/);
+      assert.doesNotMatch(a, /127\.0\.0\.1/, 'fixed addresses like Render are not pinged, so they can sleep');
       assert.doesNotMatch(a, /desktop|phone/, 'one failed check is not enough to alert');
       a = await cron();
       assert.match(a, /desktop is down: missing ffmpeg/);
@@ -342,6 +348,7 @@ try {
       laptopUp = true;
       a = await cron();
       assert.match(a, /laptop is back online/);
+      assert.equal(ytdlpHealthHits, hits, 'the cron never called the fixed service');
     });
 
     await check('/nodes shows which machines are ready', async () => {

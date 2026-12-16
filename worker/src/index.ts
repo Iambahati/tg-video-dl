@@ -35,10 +35,14 @@ export default {
   },
 
   async queue(batch, env): Promise<void> {
+    const { wakeRetries, wakeRetrySeconds } = limits(env);
     for (const msg of batch.messages) {
       try {
-        await processJob(msg.body, env);
-        msg.ack();
+        // While a sleeping yt-dlp machine (e.g. Render's free plan) wakes, the job goes back
+        // on the queue for a later try; the last try waits for the machine instead.
+        const result = await processJob(msg.body, env, { canWait: msg.attempts <= wakeRetries, retryDelay: wakeRetrySeconds });
+        if ('retryAfter' in result) msg.retry({ delaySeconds: result.retryAfter });
+        else msg.ack();
       } catch (err) {
         // processJob reports its own errors to the chat; this is for crashes (e.g. D1 down).
         console.error('queue job crashed', err instanceof Error ? err.stack : err);

@@ -1,3 +1,3 @@
-# Unpinned on purpose: platforms change often and yt-dlp ships fixes quickly.
-# Every deploy rebuilds the image, which picks up the newest release.
+# Unpinned on purpose: platforms change often and yt-dlp ships fixes quickly. The service
+# also updates yt-dlp itself each time it starts (see server.py).
 yt-dlp[default]

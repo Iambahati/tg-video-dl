@@ -19,6 +19,9 @@ export interface Env {
   LINK_TTL_DAYS?: string;
   MAX_ITEMS_PER_POST?: string;
   ALLOWED_CHAT_IDS?: string;
+  /** Queue retries while a sleeping yt-dlp machine wakes, and the seconds between them. */
+  WAKE_RETRIES?: string;
+  WAKE_RETRY_SECONDS?: string;
   /** Where machine alerts go; defaults to the first ALLOWED_CHAT_IDS entry, then ALLOWED_USER_ID. */
   ALERT_CHAT_ID?: string;
   /** Tailscale machines to use: by tag (default tag:ytdlp) or by hostname list. */

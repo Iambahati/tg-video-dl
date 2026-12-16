@@ -21,6 +21,10 @@ MAX_FILESIZE_MB = "500"
 LINK_TTL_DAYS = "7"
 # Optional: channel/group chat IDs whose posts are processed (comma-separated). Users are allowed via the ALLOWED_USER_ID secret.
 ALLOWED_CHAT_IDS = ""
+# When the only yt-dlp machine is asleep (Render's free plan), the link goes back on the queue
+# and is tried again this many times, this many seconds apart, while it wakes.
+WAKE_RETRIES = "3"
+WAKE_RETRY_SECONDS = "30"
 # Where machine alerts go (a channel or chat ID). Empty: the first ALLOWED_CHAT_IDS entry, else you.
 ALERT_CHAT_ID = ""
 # yt-dlp machines on Tailscale (needs the TAILSCALE_OAUTH_* secrets): every machine with this
@@ -46,8 +50,8 @@ TAILSCALE_NODE_URL = "https://{name}"
 # yt-dlp on Cloudflare Containers is optional (Workers Paid plan, $5/month). This file is the
 # free setup; `npm run deploy:containers` adds the container blocks from scripts/containers.mjs.
 
-# Checks the yt-dlp machines every 5 minutes, alerts the channel when one drops or returns,
-# and keeps a free Render service awake (src/monitor.ts).
+# Checks the Tailscale yt-dlp machines every 5 minutes and alerts the channel when one drops
+# or returns (src/monitor.ts). Fixed addresses like Render aren't pinged, so they can sleep.
 [triggers]
 crons = ["*/5 * * * *"]
 
@@ -70,4 +74,5 @@ queue = "tg-video-dl-jobs"
 queue = "tg-video-dl-jobs"
 max_batch_size = 1
 max_batch_timeout = 1
-max_retries = 2
+# Room for WAKE_RETRIES tries while a sleeping yt-dlp machine wakes, plus one more.
+max_retries = 4

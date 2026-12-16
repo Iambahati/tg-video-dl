@@ -3,18 +3,25 @@
 
 import { linkSecret, limits } from './config.ts';
 import { findSaved, insertVideo, setFileId } from './db.ts';
-import { UserFacingError, guessType, resolveMedia } from './extractors.ts';
+import { UserFacingError, WakingUpError, guessType, resolveMedia } from './extractors.ts';
 import { signedUrl } from './links.ts';
 import { TooLargeError, contentTypeFor, fmtBytes, objectKey, pickExtension, putResponse, sha256Hex } from './storage.ts';
 import { BOT_UPLOAD_LIMIT, fileIdOf, tg } from './telegram.ts';
 import type { UploadFile } from './telegram.ts';
 import type { Env, Job, MediaKind, SavedRow, TgMessage } from './types.ts';
 
-export type JobResult = { cached: boolean; count: number } | { error: string };
+export type JobResult = { cached: boolean; count: number } | { error: string } | { retryAfter: number };
+
+export interface JobOptions {
+  /** The queue will run this job again, so a sleeping yt-dlp machine needn't hold it open. */
+  canWait?: boolean;
+  /** Seconds before the queue tries again. */
+  retryDelay?: number;
+}
 
 const PHOTO_LIMIT = 10 * 1024 * 1024; // sendPhoto cap
 
-export async function processJob(job: Job, env: Env): Promise<JobResult> {
+export async function processJob(job: Job, env: Env, opts: JobOptions = {}): Promise<JobResult> {
   const bot = tg(env);
   const { chatId, link } = job;
   const status = (text: string) => (job.statusId ? bot.editMessageText(chatId, job.statusId, text) : null);
@@ -30,7 +37,7 @@ export async function processJob(job: Job, env: Env): Promise<JobResult> {
     }
 
     await status(`⏳ Fetching from ${link.label}…`);
-    const { items, via } = await resolveMedia(link, env);
+    const { items, via } = await resolveMedia(link, env, { deferWake: !!opts.canWait });
     const { maxBytes, maxItems } = limits(env);
     const picked = items.slice(0, maxItems);
     const hash = await sha256Hex(link.url);
@@ -84,6 +91,11 @@ export async function processJob(job: Job, env: Env): Promise<JobResult> {
     if (job.statusId) await bot.deleteMessage(chatId, job.statusId);
     return { cached: false, count: rows.length };
   } catch (err) {
+    if (err instanceof WakingUpError && opts.canWait) {
+      const delay = opts.retryDelay ?? 30;
+      await status(`😴 ${err.userMessage} Your link is waiting in the queue; I'll try again in ${delay} seconds.`);
+      return { retryAfter: delay };
+    }
     const msg =
       err instanceof UserFacingError
         ? err.userMessage

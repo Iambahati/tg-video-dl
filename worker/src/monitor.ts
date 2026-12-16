@@ -1,11 +1,11 @@
-// Checks every yt-dlp machine on a schedule (wrangler.toml [triggers], every 5 minutes) and
-// tells your Telegram channel when one drops, comes back or joins. The last known state of
-// each machine is kept in the D1 `nodes` table, so an alert goes out once per change.
+// Checks your Tailscale yt-dlp machines on a schedule (wrangler.toml [triggers], every 5
+// minutes) and tells your Telegram channel when one drops, comes back or joins. The last known
+// state of each machine is kept in the D1 `nodes` table, so an alert goes out once per change.
 //
-// The same check keeps a free Render service awake: Render puts a service to sleep after 15
-// minutes without requests, and this asks its /health every 5.
+// Fixed addresses in YTDLP_API_URL (like a free Render service) are left alone, so they can
+// sleep when idle; a link that finds one asleep waits on the queue while it wakes.
 
-import { checkNode, describe, listNodes, staticNodes, type NodeCheck, type YtdlpNode } from './nodes.ts';
+import { checkNode, describe, listNodes, staticNodes, tailscaleNodes, type NodeCheck, type YtdlpNode } from './nodes.ts';
 import { tg } from './telegram.ts';
 import type { Env, NodeRow } from './types.ts';
 
@@ -35,14 +35,13 @@ export async function monitorNodes(env: Env): Promise<MonitorResult> {
     (await env.DB.prepare('SELECT * FROM nodes').all<NodeRow>()).results.map((r) => [r.name, r] as const)
   );
 
-  // If the Tailscale API itself can't be read, say so once and still check the fixed addresses.
-  let nodes: YtdlpNode[];
+  // If the Tailscale API itself can't be read, say so once.
+  let nodes: YtdlpNode[] = [];
   let apiProblem: string | null = null;
   try {
-    nodes = await listNodes(env);
+    nodes = await tailscaleNodes(env);
   } catch (e) {
     apiProblem = e instanceof Error ? e.message : String(e);
-    nodes = staticNodes(env);
   }
   if (env.TAILSCALE_API_KEY || env.TAILSCALE_OAUTH_CLIENT_ID) {
     const api: YtdlpNode = { name: TAILSCALE_API, url: env.TAILSCALE_API_BASE || 'https://api.tailscale.com', source: 'static', online: true };

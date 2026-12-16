@@ -25,11 +25,59 @@ import platform
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import metadata
 from urllib.parse import quote, urlparse
 
-import yt_dlp
+# Platforms change often and yt-dlp ships fixes within days, so the service updates yt-dlp
+# from PyPI every time it starts (a sleeping Render service starts on each wake), and again
+# every YTDLP_UPDATE_HOURS while it runs, restarting itself when no download is in progress.
+# YTDLP_AUTO_UPDATE=0 turns this off; YTDLP_NIGHTLY=1 follows yt-dlp's nightly builds.
+AUTO_UPDATE = os.environ.get("YTDLP_AUTO_UPDATE", "1") != "0"
+UPDATE_HOURS = float(os.environ.get("YTDLP_UPDATE_HOURS", "24"))
+NIGHTLY = os.environ.get("YTDLP_NIGHTLY") == "1"
+
+
+def installed_ytdlp() -> str | None:
+    try:
+        return metadata.version("yt-dlp")
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def update_ytdlp() -> bool:
+    """Upgrades yt-dlp with pip. Returns True if a newer version was installed."""
+    before = installed_ytdlp()
+    cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir",
+           "--disable-pip-version-check", "--upgrade", "yt-dlp[default]"]
+    if NIGHTLY:
+        cmd.insert(-1, "--pre")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"yt-dlp update failed ({e}); keeping {before}", flush=True)
+        return False
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["unknown error"]
+        print(f"yt-dlp update failed ({detail[0][:200]}); keeping {before}", flush=True)
+        return False
+    after = installed_ytdlp()
+    if after != before:
+        print(f"yt-dlp updated: {before} -> {after}", flush=True)
+    return after != before
+
+
+if __name__ == "__main__" and AUTO_UPDATE:
+    update_ytdlp()  # before the import below, so this process runs the newest version
+
+import yt_dlp  # noqa: E402
+
+_active = 0  # downloads in progress; the updater restarts only when this is 0
+_active_lock = threading.Lock()
 
 API_KEY = os.environ.get("API_KEY", "")
 PORT = int(os.environ.get("PORT", "8080"))
@@ -79,6 +127,8 @@ def download(url: str, max_height: int, workdir: str) -> dict:
     }
     if COOKIES_FILE and os.path.exists(COOKIES_FILE):
         opts["cookiefile"] = COOKIES_FILE
+    # YouTube needs a JavaScript runtime; use whichever is installed (the image has QuickJS).
+    opts["js_runtimes"] = {"deno": {}, "node": {}, "quickjs": {}}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         path = ydl.prepare_filename(info)
@@ -112,7 +162,9 @@ def requirements() -> dict:
         writable, free_mb = False, 0
     ffmpeg = _version(["ffmpeg", "-version"])
     js = next(
-        (f"{name}: {v}" for name in ("deno", "node", "bun") if (v := _version([name, "--version"]))),
+        (f"{name}: {v}" for name, cmd in (("deno", ["deno", "--version"]), ("node", ["node", "--version"]),
+                                           ("quickjs", ["qjs", "-h"]))
+         if (v := _version(cmd))),
         None,
     )
     missing = []
@@ -133,7 +185,7 @@ def requirements() -> dict:
         "download_dir": DOWNLOAD_DIR,
         "free_mb": free_mb,
         "missing": missing,
-        "warnings": [] if js else ["no JavaScript runtime (deno), so YouTube may fail"],
+        "warnings": [] if js else ["no JavaScript runtime (deno, node or quickjs), so YouTube may fail"],
     }
 
 
@@ -175,8 +227,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "unsupported link"})
         max_height = int(req.get("maxHeight") or 1080)
 
+        global _active
         os.makedirs(DOWNLOAD_DIR, exist_ok=True)
         workdir = tempfile.mkdtemp(prefix="dl-", dir=DOWNLOAD_DIR)
+        with _active_lock:
+            _active += 1
         try:
             try:
                 result = download(url, max_height, workdir)
@@ -215,6 +270,22 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
+            with _active_lock:
+                _active -= 1
+
+
+def keep_updated():
+    """Checks for a newer yt-dlp every UPDATE_HOURS and restarts into it once idle."""
+    while True:
+        time.sleep(UPDATE_HOURS * 3600)
+        if not update_ytdlp():
+            continue
+        while True:
+            with _active_lock:
+                if _active == 0:
+                    print("restarting to load the new yt-dlp", flush=True)
+                    os.execv(sys.executable, [sys.executable, *sys.argv])
+            time.sleep(5)
 
 
 if __name__ == "__main__":
@@ -226,4 +297,7 @@ if __name__ == "__main__":
         print("not ready for downloads, missing: " + ", ".join(req["missing"]))
     for w in req["warnings"]:
         print("warning: " + w)
+    print(f"yt-dlp {yt_dlp.version.__version__}" + (f", checking for updates every {UPDATE_HOURS:g} h" if AUTO_UPDATE else ""), flush=True)
+    if AUTO_UPDATE and UPDATE_HOURS > 0:
+        threading.Thread(target=keep_updated, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
